@@ -32,6 +32,17 @@ impl TextInput {
         self.chars.iter().collect()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    /// The caret is on the first (`up`) or last wrapped row, so moving
+    /// further that way would leave the text.
+    pub fn at_edge_row(&self, up: bool) -> bool {
+        let (row, _) = self.caret(self.wrap_width);
+        if up { row == 0 } else { row + 1 == self.row_ranges(self.wrap_width).len() }
+    }
+
     pub fn set_wrap_width(&mut self, width: usize) {
         self.wrap_width = width.max(1);
     }

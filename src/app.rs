@@ -59,34 +59,6 @@ use crate::sql::{
     render_buffer_sql, render_value_sql, single_row_suffix,
 };
 
-/// Helper: extract the printable character from a `KeyCode::Char(_)` event,
-/// or `None` if it's anything else (function keys, arrows, etc.). Centralizes
-/// the `Char` → `char` mapping for the insert-row modal's text input.
-fn extract_char_payload(code: KeyCode, is_ctrl: bool) -> Option<char> {
-    if is_ctrl {
-        return None;
-    }
-    match code {
-        KeyCode::Char(c) => Some(c),
-        _ => None,
-    }
-}
-
-/// Phase-1 plan for the INSERT-row modal. Captures what
-/// the handler needs from immutable borrows before it mutates the modal. `is_skip` is true when the focused field is in the
-/// "skip / use DEFAULT" state (buffer = None), distinct from `is_sentinel`
-/// which is the NULL state.
-struct InsertKeyPlan {
-    is_ctrl: bool,
-    key: KeyCode,
-    char_payload: Option<char>,
-    is_sentinel: bool,
-    is_nullable: bool,
-    is_skip: bool,
-    focused: usize,
-    n: usize,
-}
-
 /// Expand a leading `~/` to the user's home directory.
 fn expand_tilde(path: &str) -> std::path::PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -1209,144 +1181,25 @@ impl App {
                     return;
                 }
 
-                // If INSERT-row modal is open, route keys. Two phases:
-                // gather everything from immutable
-                // borrows first, then mutate in phase 2. Insert modal doesn't
-                // need a SQL-preview confirm step — the user has already
-                // reviewed their values field by field, and the statement is
-                // additive (new row) rather than destructive.
-                if exp.insert_row_modal.is_some() {
-                    let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                    let plan: InsertKeyPlan = {
-                        let m = exp.insert_row_modal.as_ref().unwrap();
-                        let n = m.column_meta.len();
-                        let focused = m.focused_field;
-                        let is_sentinel = m
-                            .field_buffers
-                            .get(focused)
-                            .and_then(|x| x.as_ref())
-                            .map(|s| s == NULL_SENTINEL)
-                            .unwrap_or(false);
-                        let is_nullable = m
-                            .column_meta
-                            .get(focused)
-                            .map(|c| c.is_nullable)
-                            .unwrap_or(false);
-                        let is_skip = m
-                            .field_buffers
-                            .get(focused)
-                            .map(|x| x.is_none())
-                            .unwrap_or(true);
-                        InsertKeyPlan {
-                            is_ctrl,
-                            key: key.code,
-                            char_payload: extract_char_payload(key.code, is_ctrl),
-                            is_sentinel,
-                            is_nullable,
-                            is_skip,
-                            focused,
-                            n,
+                // Same for the insert-row form. There is no SQL preview step:
+                // the user reviews the values field by field, and the
+                // statement only adds a row.
+                if let Some(form) = &mut exp.insert_row_modal {
+                    use crate::ui::screens::explorer::InsertRowOutcome;
+                    match form.handle_key(key) {
+                        InsertRowOutcome::Continue => {}
+                        InsertRowOutcome::Close => {
+                            exp.insert_row_modal = None;
+                            self.toasts.push(ToastKind::Info, "insert cancelled".to_string());
                         }
-                    };
-
-                    // Phase 2: apply the plan to the mutable modal state.
-                    match plan.key {
-                        KeyCode::Esc => {
-                            // Esc on an empty field → flip back to "skip" state
-                            // (handy for "I changed my mind, let the server
-                            // apply DEFAULT"). Esc on a populated field or on
-                            // the sentinel just cancels the modal entirely.
-                            if plan.is_skip {
-                                exp.insert_row_modal = None;
-                                self.toasts.push(
-                                    ToastKind::Info,
-                                    "insert cancelled".to_string(),
-                                );
-                            } else {
-                                let m = exp.insert_row_modal.as_mut().unwrap();
-                                m.field_buffers[plan.focused] = None;
-                            }
-                        }
-                        KeyCode::Tab | KeyCode::Down => {
-                            if plan.n > 0 {
-                                let m = exp.insert_row_modal.as_mut().unwrap();
-                                m.focused_field = (plan.focused + 1) % plan.n;
-                            }
-                        }
-                        KeyCode::BackTab | KeyCode::Up => {
-                            if plan.n > 0 {
-                                let m = exp.insert_row_modal.as_mut().unwrap();
-                                m.focused_field = if plan.focused == 0 {
-                                    plan.n - 1
-                                } else {
-                                    plan.focused - 1
-                                };
-                            }
-                        }
-                        // Ctrl+N: mark the focused field as NULL. Only valid
-                        // on nullable columns; non-nullable columns get a
-                        // warning toast (the row would be rejected anyway).
-                        KeyCode::Char('n') | KeyCode::Char('N') if plan.is_ctrl => {
-                            if plan.is_nullable {
-                                if !plan.is_sentinel {
-                                    let m = exp.insert_row_modal.as_mut().unwrap();
-                                    m.field_buffers[plan.focused] =
-                                        Some(NULL_SENTINEL.to_string());
-                                }
-                            } else {
-                                self.toasts.push(
-                                    ToastKind::Warning,
-                                    "this column is NOT NULL — cannot set to NULL".to_string(),
-                                );
-                            }
-                        }
-                        // Backspace: drop the last char of the focused buffer.
-                        // If the buffer holds the NULL sentinel, Backspace
-                        // flips it back to the "skip" state instead of
-                        // corrupting the literal sentinel string.
-                        KeyCode::Backspace => {
-                            let m = exp.insert_row_modal.as_mut().unwrap();
-                            match m.field_buffers[plan.focused].as_mut() {
-                                None => {}
-                                Some(s) if s == NULL_SENTINEL => {
-                                    m.field_buffers[plan.focused] = None;
-                                }
-                                Some(s) => {
-                                    s.pop();
-                                    if s.is_empty() {
-                                        // Empty string is the same as
-                                        // "skip" — collapse it so the UI
-                                        // shows <skip> instead of an
-                                        // empty bar. Saves a keystroke.
-                                        m.field_buffers[plan.focused] = None;
-                                    }
-                                }
-                            }
-                        }
-                        KeyCode::Char(_) if !plan.is_ctrl => {
-                            if let Some(c) = plan.char_payload {
-                                let m = exp.insert_row_modal.as_mut().unwrap();
-                                let buf = m.field_buffers[plan.focused].get_or_insert_with(String::new);
-                                // If the buffer is the NULL sentinel, the
-                                // first typed char starts a fresh value
-                                // (overwrite semantics) — same as cell-edit.
-                                if buf == NULL_SENTINEL {
-                                    m.field_buffers[plan.focused] = Some(c.to_string());
-                                } else {
-                                    buf.push(c);
-                                }
-                            }
-                        }
-                        // Enter (submit) is intentionally handled in the async
-                        // event loop, not here. Building the SQL + executing
-                        // it against the driver + refreshing the page all need
-                        // `.await` and access to `drv` / `app`, which are
-                        // out of scope in this sync `handle_key`. The
-                        // cell-edit modal uses the same split: char/backspace
-                        // routing happens here, but Enter opens the
-                        // SQL-confirm modal in the event loop.
-                        KeyCode::Enter => {}
-                        _ => {}
+                        InsertRowOutcome::ConfirmDiscard => self.toasts.push(
+                            ToastKind::Warning,
+                            "press [Esc] again to discard the new row".to_string(),
+                        ),
+                        InsertRowOutcome::NotNullable => self.toasts.push(
+                            ToastKind::Warning,
+                            "this column is NOT NULL — cannot set to NULL".to_string(),
+                        ),
                     }
                     return;
                 }
@@ -4123,17 +3976,20 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     //     We don't go through a SQL-confirm modal because the
                     //     statement is additive (new row) and the user has
                     //     already reviewed every value field by field.
+                    //     (Alt+Enter is a line break inside the value.)
                     if let Some(m) = &exp.insert_row_modal {
-                        if key.code == KeyCode::Enter {
+                        if key.code == KeyCode::Enter
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                        {
                             // Snapshot the modal state into a plain Vec so
                             // the borrow on `exp.insert_row_modal` ends
                             // before we touch `drv` and `exp.active_tab_mut`.
-                            let mut fields: Vec<(String, Option<String>)> =
-                                Vec::with_capacity(m.column_meta.len());
-                            for (i, col) in m.column_meta.iter().enumerate() {
-                                let buf = m.field_buffers.get(i).cloned().flatten();
-                                fields.push((col.name.clone(), buf));
-                            }
+                            let fields: Vec<(String, Option<String>)> = m
+                                .column_meta
+                                .iter()
+                                .zip(&m.fields)
+                                .map(|(col, field)| (col.name.clone(), field.sql_literal()))
+                                .collect();
                             let cref = m.collection.clone();
 
                             let driver_name = drv.info().name.clone();
@@ -5864,13 +5720,10 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                                 if t.column_meta.is_empty() {
                                                     None
                                                 } else {
-                                                    let n = t.column_meta.len();
-                                                    Some(crate::ui::screens::explorer::InsertRowModalState {
-                                                        collection: t.collection.clone(),
-                                                        field_buffers: vec![None; n],
-                                                        column_meta: t.column_meta.clone(),
-                                                        focused_field: 0,
-                                                    })
+                                                    Some(crate::ui::screens::explorer::InsertRowModalState::new(
+                                                        t.collection.clone(),
+                                                        t.column_meta.clone(),
+                                                    ))
                                                 }
                                             }
                                             _ => None,
@@ -6012,16 +5865,19 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                 // the paste is replayed as key presses for them, which is
                 // exactly what the terminal used to send.
                 Event::Paste(text) => {
-                    // The cell editor holds multi-line values, so its paste
-                    // keeps the line breaks.
-                    if let Some(edit) = app
-                        .explorer_state
-                        .as_mut()
-                        .and_then(|exp| exp.cell_edit_modal.as_mut())
+                    // Cell values can span lines, so pasting into the cell
+                    // editor or the insert form keeps the line breaks.
+                    if let Some(exp) = app.explorer_state.as_mut()
                         && !app.help_open
                     {
-                        edit.paste(&text);
-                        continue;
+                        if let Some(edit) = exp.cell_edit_modal.as_mut() {
+                            edit.paste(&text);
+                            continue;
+                        }
+                        if let Some(form) = exp.insert_row_modal.as_mut() {
+                            form.paste(&text);
+                            continue;
+                        }
                     }
                     let into_editor = app
                         .explorer_state
