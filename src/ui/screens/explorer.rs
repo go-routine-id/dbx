@@ -16,6 +16,8 @@ use crate::export::ExportFormat;
 use crate::theme::Theme;
 use crate::ui::screens::erd::{self, ErdTab};
 use crate::ui::screens::query::{self, QueryConsole};
+use crate::ui::widgets::text_input::TextInput;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusedPane {
@@ -44,9 +46,18 @@ pub struct CellEditModalState {
     /// The column's SQL data type (e.g. VARCHAR(64), TIMESTAMP) — shown so
     /// the user knows what kind of value is expected.
     pub data_type: String,
+    /// Position in the DISPLAYED rows; shown to the user, never used to find
+    /// the row again.
     pub row_idx: usize,
-    pub col_idx: usize,
-    pub text_buffer: String,
+    /// Columns and values of the row being edited, captured on open. The
+    /// UPDATE targets exactly this row, whatever the grid does meanwhile.
+    pub columns: Vec<String>,
+    pub row: Record,
+    /// The cell's value before editing.
+    pub original: Value,
+    pub input: TextInput,
+    /// The cell will be set to NULL; `input` is ignored while this is set.
+    pub is_null: bool,
     /// Whether the column allows NULL. When true, the user can press `Ctrl+N`
     /// inside the modal to set the cell to NULL. The SQL preview then emits
     /// `SET col = NULL` instead of `SET col = '<value>'`.
@@ -58,11 +69,122 @@ pub struct CellEditModalState {
     pub bool_selection: usize,
 }
 
+/// What the event loop has to do after the cell editor consumed a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellEditOutcome {
+    Continue,
+    Close,
+    /// NULL was requested on a NOT NULL column.
+    NotNullable,
+}
+
+impl CellEditModalState {
+    /// The edited value in the form `sql::render_buffer_sql` takes: the text,
+    /// or `NULL_SENTINEL` for SQL NULL.
+    pub fn value(&self) -> String {
+        if self.is_boolean {
+            match self.bool_selection {
+                0 => "true".to_string(),
+                1 => "false".to_string(),
+                _ => crate::app::NULL_SENTINEL.to_string(),
+            }
+        } else if self.is_null {
+            crate::app::NULL_SENTINEL.to_string()
+        } else {
+            self.input.text()
+        }
+    }
+
+    /// True when saving would write back what is already there. Compares
+    /// against the original VALUE, so the text "NULL" is not SQL NULL.
+    pub fn is_unchanged(&self) -> bool {
+        let new = self.value();
+        match &self.original {
+            Value::Null => new == crate::app::NULL_SENTINEL,
+            other => new != crate::app::NULL_SENTINEL && new == other.display_str(),
+        }
+    }
+
+    /// Text the editor starts from. NULL has no text of its own.
+    pub fn initial_input(original: &Value) -> TextInput {
+        match original {
+            Value::Null => TextInput::new(""),
+            other => TextInput::new(&other.display_str()),
+        }
+    }
+
+    pub fn paste(&mut self, text: &str) {
+        if self.is_boolean {
+            return;
+        }
+        self.start_typing();
+        self.input.insert_str(text);
+    }
+
+    /// Typing over NULL starts a fresh value.
+    fn start_typing(&mut self) {
+        if self.is_null {
+            self.is_null = false;
+            self.input = TextInput::new("");
+        }
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) -> CellEditOutcome {
+        let is_ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => return CellEditOutcome::Close,
+            KeyCode::Char('n' | 'N') if is_ctrl => {
+                if !self.is_nullable {
+                    return CellEditOutcome::NotNullable;
+                }
+                self.is_null = true;
+                self.bool_selection = 2;
+            }
+            _ if self.is_boolean => {
+                let n = if self.is_nullable { 3 } else { 2 };
+                match key.code {
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        self.bool_selection = (self.bool_selection + n - 1) % n;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        self.bool_selection = (self.bool_selection + 1) % n;
+                    }
+                    _ => {}
+                }
+            }
+            // Back to the value the cell had when the editor opened.
+            KeyCode::Char('g' | 'G') if is_ctrl => {
+                self.is_null = matches!(self.original, Value::Null);
+                self.input = Self::initial_input(&self.original);
+            }
+            // Backspace takes NULL back: to the original text, or to an empty
+            // string when the cell was NULL to begin with.
+            KeyCode::Backspace if self.is_null => {
+                self.is_null = false;
+                self.input = Self::initial_input(&self.original);
+            }
+            KeyCode::Char(_) if !is_ctrl => {
+                self.start_typing();
+                self.input.handle_key(key);
+            }
+            // Moving the caret around must not silently drop the NULL.
+            _ if self.is_null => {}
+            _ => {
+                self.input.handle_key(key);
+            }
+        }
+        CellEditOutcome::Continue
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SqlConfirmModalState {
     pub collection: CollectionRef,
     pub sql_query: String,
     pub row_idx: usize,
+    /// Cell editor to go back to when the statement is cancelled or fails, so
+    /// the typed value is not lost.
+    pub return_to: Option<Box<CellEditModalState>>,
 }
 
 /// Pick which saved connection to compare the current schema against.
@@ -1054,6 +1176,21 @@ impl ExplorerState {
         self.tree_nodes.get(self.selected_tree_index)
     }
 
+    /// A form or dialog is open and owns the keyboard, so workspace shortcuts
+    /// must not fire for keys typed into it.
+    pub fn modal_owns_keys(&self) -> bool {
+        self.export_modal.is_some()
+            || self.cell_edit_modal.is_some()
+            || self.insert_row_modal.is_some()
+            || self.sql_confirm_modal.is_some()
+            || self.object_search.is_some()
+            || self.import_csv_modal.is_some()
+            || self.schema_edit_modal.is_some()
+            || self.create_object_modal.is_some()
+            || self.create_db_modal.is_some()
+            || self.create_table_modal.is_some()
+    }
+
     pub fn active_tab(&self) -> Option<&WorkspaceTab> {
         self.tabs.get(self.active_tab_index)
     }
@@ -1101,7 +1238,7 @@ pub fn render_explorer(
         render_filter_modal(f, area, filter_modal, theme);
     }
 
-    if let Some(edit_modal) = &state.cell_edit_modal {
+    if let Some(edit_modal) = &mut state.cell_edit_modal {
         render_cell_edit_modal(f, area, edit_modal, theme);
     }
 
@@ -3042,11 +3179,22 @@ fn render_filter_modal(f: &mut Frame, area: Rect, modal: &FilterModalState, them
 fn render_cell_edit_modal(
     f: &mut Frame,
     area: Rect,
-    modal: &CellEditModalState,
+    modal: &mut CellEditModalState,
     theme: &Theme,
 ) {
-    let width = 64.min(area.width.saturating_sub(4));
-    let height = 8.min(area.height.saturating_sub(2));
+    let width = 90.min(area.width.saturating_sub(4));
+    // Popup border + input border on both sides, plus one cell so the caret
+    // still has somewhere to sit after a full row.
+    let wrap_width = (width as usize).saturating_sub(5).max(1);
+    modal.input.set_wrap_width(wrap_width);
+
+    // Two borders each for popup and input box, two hint lines. The box grows
+    // with the value, but starts at three rows so it doesn't jump around.
+    const CHROME: u16 = 6;
+    let max_rows = area.height.saturating_sub(CHROME + 2).clamp(1, 14);
+    let wanted = if modal.is_boolean { 1 } else { modal.input.rows(wrap_width).len().max(3) };
+    let visible_rows = wanted.min(max_rows as usize) as u16;
+    let height = (visible_rows + CHROME).min(area.height.saturating_sub(2));
 
     let popup_area = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
@@ -3057,16 +3205,13 @@ fn render_cell_edit_modal(
 
     f.render_widget(Clear, popup_area);
 
-    // Title carries the NULLABLE badge so the user knows up-front whether
-    // they can set this cell to NULL (only on nullable columns).
-    let nullable_tag = if modal.is_nullable { " [NULLABLE]" } else { "" };
+    let nullable_tag = if modal.is_nullable { "nullable" } else { "NOT NULL" };
     let title = format!(
-        " Edit Value: {}.{} ({}) (Row #{}, Col #{}){nullable_tag} ",
+        " Edit {}.{} · {} · {nullable_tag} · row {} ",
         modal.collection.name,
         modal.column_name,
         modal.data_type,
         modal.row_idx + 1,
-        modal.col_idx + 1
     );
     let block = Block::default()
         .borders(Borders::ALL)
@@ -3081,9 +3226,9 @@ fn render_cell_edit_modal(
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Input box
-            Constraint::Length(1), // NULLABLE-specific hint or blank
-            Constraint::Length(1), // Common hint
+            Constraint::Length(visible_rows + 2), // Input box / boolean options
+            Constraint::Length(1),                // Main actions
+            Constraint::Length(1),                // Editing shortcuts
         ])
         .split(inner);
 
@@ -3127,37 +3272,51 @@ fn render_cell_edit_modal(
     let input_inner = input_block.inner(chunks[0]);
     f.render_widget(input_block, chunks[0]);
 
-    // Render the buffer. The `__DBX_NULL__` sentinel means the user picked
-    // "set to NULL" via Ctrl+N. Display it as a bold-italic `NULL` so the
-    // user sees an unambiguous preview before reviewing the SQL.
-    if modal.text_buffer == crate::app::NULL_SENTINEL {
-        let null_line = Line::from(vec![
-            Span::styled(
-                "NULL",
-                Style::default()
-                    .fg(theme.warning)
-                    .add_modifier(Modifier::BOLD | Modifier::ITALIC),
-            ),
-        ]);
+    if modal.is_null {
+        let null_line = Line::from(Span::styled(
+            "NULL",
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+        ));
         f.render_widget(Paragraph::new(null_line), input_inner);
     } else {
-        f.render_widget(Paragraph::new(modal.text_buffer.as_str()).style(theme.base()), input_inner);
+        let rows = modal.input.rows(wrap_width);
+        let (caret_row, caret_col) = modal.input.caret(wrap_width);
+        let visible = input_inner.height as usize;
+        // Keep the caret on the last visible row once the value overflows.
+        let top = (caret_row + 1).saturating_sub(visible);
+        let lines: Vec<Line> = rows.into_iter().skip(top).take(visible).map(Line::from).collect();
+        f.render_widget(Paragraph::new(lines).style(theme.base()), input_inner);
+
+        let caret = Rect {
+            x: input_inner.x + caret_col as u16,
+            y: input_inner.y + (caret_row - top) as u16,
+            width: 1,
+            height: 1,
+        }
+        .intersection(input_inner);
+        f.buffer_mut()
+            .set_style(caret, Style::default().add_modifier(Modifier::REVERSED));
     }
 
-    // NULLABLE-specific shortcut hint (only when column accepts NULL).
+    let hint_line = |hints: &[(&'static str, &'static str)]| {
+        let mut spans = Vec::new();
+        for (key, label) in hints {
+            spans.push(Span::styled(format!("[{key}] "), theme.accent()));
+            spans.push(Span::styled(format!("{label}  "), theme.dim()));
+        }
+        Paragraph::new(Line::from(spans)).alignment(Alignment::Center)
+    };
+    f.render_widget(
+        hint_line(&[("Enter", "Review SQL"), ("Alt+Enter", "New line"), ("Esc", "Cancel")]),
+        chunks[1],
+    );
+    let mut edit_hints = vec![("Ctrl+U", "Clear line"), ("Ctrl+G", "Revert")];
     if modal.is_nullable {
-        let set_null_hint = Line::from(vec![
-            Span::styled("[Ctrl+N] ", theme.accent().add_modifier(Modifier::BOLD)),
-            Span::styled("Set to NULL  ", theme.dim()),
-            Span::styled("  |  ", theme.dim()),
-            Span::styled("[Esc] ", theme.accent()),
-            Span::styled("clear NULL", theme.dim()),
-        ]);
-        f.render_widget(Paragraph::new(set_null_hint).alignment(Alignment::Center), chunks[1]);
+        edit_hints.push(("Ctrl+N", "Set NULL"));
     }
-
-    let hint = "[Enter] Review SQL Mutation | [Esc] Cancel";
-    f.render_widget(Paragraph::new(Span::styled(hint, theme.dim())).alignment(Alignment::Center), chunks[2]);
+    f.render_widget(hint_line(&edit_hints), chunks[2]);
 }
 
 fn render_sql_confirm_modal(
@@ -3166,8 +3325,20 @@ fn render_sql_confirm_modal(
     modal: &SqlConfirmModalState,
     theme: &Theme,
 ) {
-    let width = 70.min(area.width.saturating_sub(4));
-    let height = 9.min(area.height.saturating_sub(2));
+    let width = 90.min(area.width.saturating_sub(4));
+    // Wrapped, so the WHERE clause is visible before anything is executed.
+    const CHROME: u16 = 6;
+    let max_rows = area.height.saturating_sub(CHROME + 2).max(1) as usize;
+    let mut sql_rows =
+        TextInput::new(&modal.sql_query).rows((width as usize).saturating_sub(4));
+    if sql_rows.len() > max_rows && max_rows >= 3 {
+        // A long value is cut in the middle: the WHERE clause is at the end.
+        let head = (max_rows - 1) / 2;
+        let tail = max_rows - 1 - head;
+        let hidden = sql_rows.len() - head - tail;
+        sql_rows.splice(head..head + hidden, [format!("… {hidden} more lines …")]);
+    }
+    let height = (sql_rows.len() as u16 + CHROME).min(area.height.saturating_sub(2));
 
     let popup_area = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
@@ -3196,13 +3367,13 @@ fn render_sql_confirm_modal(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Warning
-            Constraint::Length(3), // SQL snippet box
+            Constraint::Min(3),    // SQL snippet box
             Constraint::Length(1), // Action hints
         ])
         .split(inner);
 
     let warning = Line::from(vec![
-        Span::styled("⚠️  Ready to execute UPDATE statement:", theme.warning().add_modifier(Modifier::BOLD)),
+        Span::styled("⚠️  Ready to execute this statement:", theme.warning().add_modifier(Modifier::BOLD)),
     ]);
     f.render_widget(Paragraph::new(warning), chunks[0]);
 
@@ -3212,12 +3383,15 @@ fn render_sql_confirm_modal(
         .border_style(theme.border());
     let sql_inner = sql_block.inner(chunks[1]);
     f.render_widget(sql_block, chunks[1]);
-    f.render_widget(Paragraph::new(modal.sql_query.as_str()).style(theme.base()), sql_inner);
+    f.render_widget(Paragraph::new(sql_rows.join("\n")).style(theme.base()), sql_inner);
 
     let hints = Line::from(vec![
-        Span::styled("[Enter] Execute UPDATE", theme.accent().add_modifier(Modifier::BOLD)),
+        Span::styled("[Enter] Execute", theme.accent().add_modifier(Modifier::BOLD)),
         Span::styled("  |  ", theme.dim()),
-        Span::styled("[Esc] Cancel", theme.dim()),
+        Span::styled(
+            if modal.return_to.is_some() { "[Esc] Back to editing" } else { "[Esc] Cancel" },
+            theme.dim(),
+        ),
     ]);
     f.render_widget(Paragraph::new(hints).alignment(Alignment::Center), chunks[2]);
 }
@@ -3492,6 +3666,67 @@ mod tests {
         // No query -> no matches at all.
         tab.search_query.clear();
         assert!(search_matches(&tab).is_empty());
+    }
+
+    fn cell_editor(original: Value) -> CellEditModalState {
+        CellEditModalState {
+            collection: CollectionRef {
+                namespace: Namespace("main".to_string()),
+                name: "t".to_string(),
+            },
+            column_name: "c".to_string(),
+            data_type: "TEXT".to_string(),
+            row_idx: 0,
+            columns: vec!["c".to_string()],
+            row: record(vec![original.clone()]),
+            input: CellEditModalState::initial_input(&original),
+            is_null: matches!(original, Value::Null),
+            original,
+            is_nullable: true,
+            is_boolean: false,
+            bool_selection: 2,
+        }
+    }
+
+    fn press(edit: &mut CellEditModalState, code: KeyCode, mods: KeyModifiers) -> CellEditOutcome {
+        edit.handle_key(KeyEvent::new(code, mods))
+    }
+
+    /// Opening a NULL cell used to load the text "NULL", so Enter wrote the
+    /// string 'NULL' over it.
+    #[test]
+    fn test_cell_editor_treats_null_as_null() {
+        let mut edit = cell_editor(Value::Null);
+        assert!(edit.is_unchanged());
+        press(&mut edit, KeyCode::Left, KeyModifiers::NONE);
+        assert!(edit.is_unchanged());
+        press(&mut edit, KeyCode::Char('a'), KeyModifiers::NONE);
+        assert_eq!(edit.value(), "a");
+        press(&mut edit, KeyCode::Char('g'), KeyModifiers::CONTROL);
+        assert!(edit.is_unchanged());
+        // Backspace on NULL is how an empty string is entered.
+        press(&mut edit, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(edit.value(), "");
+        assert!(!edit.is_unchanged());
+        // The text "NULL" is a different value from SQL NULL.
+        let edit = cell_editor(Value::String("NULL".into()));
+        assert!(edit.is_unchanged() && !edit.is_null);
+    }
+
+    #[test]
+    fn test_cell_editor_set_null_and_back() {
+        let mut edit = cell_editor(Value::String("ada".into()));
+        press(&mut edit, KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(edit.value(), crate::app::NULL_SENTINEL);
+        press(&mut edit, KeyCode::Backspace, KeyModifiers::NONE);
+        assert_eq!(edit.value(), "ada");
+        edit.is_nullable = false;
+        assert_eq!(
+            press(&mut edit, KeyCode::Char('n'), KeyModifiers::CONTROL),
+            CellEditOutcome::NotNullable
+        );
+        assert_eq!(edit.value(), "ada");
+        assert_eq!(press(&mut edit, KeyCode::Esc, KeyModifiers::NONE), CellEditOutcome::Close);
     }
 
     /// `selected_row` indexes the DISPLAYED rows. Row actions (copy, edit and

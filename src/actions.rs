@@ -193,6 +193,7 @@ pub fn start_console_query(
             },
             sql_query: query_text,
             row_idx: 0,
+            return_to: None,
         });
         return;
     }
@@ -717,6 +718,7 @@ pub async fn run_erd_menu_action(
                 collection: cref,
                 sql_query: format!("DROP TABLE {q_ns}.{q_tbl};"),
                 row_idx: 0,
+                return_to: None,
             });
         }
         _ => {}

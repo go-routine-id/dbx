@@ -84,7 +84,7 @@ pub const PICKER_HELP_BINDINGS: [(&str, &str); 7] = [
     ("Esc", "close popup / back"),
 ];
 
-pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 63] = [
+pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 65] = [
     ("Tab", "toggle focus between Explorer tree & Workspace / subpane"),
     ("c", "open new SQL Query Console tab"),
     ("g", "open In-Terminal ERD diagram for selected database"),
@@ -126,6 +126,8 @@ pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 63] = [
     ("Y / Ctrl+Y (in row detail)", "copy the expanded row (JSON / TSV)"),
     ("Ctrl+E", "open export dialog (CSV, JSON, SQL INSERT, SQL dump, xlsx)"),
     ("e / Enter", "edit active cell value (shows safe SQL confirmation)"),
+    ("Ctrl+N / Ctrl+G (in cell edit)", "set the cell to NULL / revert to the original value"),
+    ("Alt+Enter (in cell edit)", "insert a line break"),
     ("e (on tree table)", "edit table schema (ALTER: drop/add column, rename)"),
     ("a (in tree)", "create schema / view / type / function — table opens a column form"),
     ("N (on a database node)", "create a new database (with SQL preview)"),

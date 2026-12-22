@@ -198,6 +198,9 @@ and the rest of the app just works.
 | `Enter` (on cell, in table tab) | Edit cell |
 | `Backspace` (on row, in table tab) | Delete row (with SQL confirm) |
 | `Ctrl+N` (in cell edit) | Set cell to `NULL` (nullable columns only) |
+| `Ctrl+G` (in cell edit) | Revert to the original value |
+| `Alt+Enter` (in cell edit) | Insert a line break |
+| `Ctrl+←` / `Ctrl+→`, `Ctrl+W`, `Ctrl+U` (in cell edit) | Jump by word, delete word, clear to line start |
 | `y` / `Y` | Copy cell / row |
 | `w` (in workspace) | Close active tab |
 | `?` | Help overlay |

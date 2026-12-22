@@ -6,4 +6,5 @@ pub mod help;
 pub mod popup;
 pub mod spinner;
 pub mod statusbar;
+pub mod text_input;
 pub mod toast;
