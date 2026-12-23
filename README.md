@@ -197,7 +197,10 @@ and the rest of the app just works.
 | `i` (in table tab) | Insert a new row |
 | `Enter` (on cell, in table tab) | Edit cell |
 | `Backspace` (on row, in table tab) | Delete row (with SQL confirm) |
-| `Ctrl+N` (in cell edit) | Set cell to `NULL` (nullable columns only) |
+| `Ctrl+N` (in cell edit / insert) | Set cell to `NULL` (nullable columns only) |
+| `Ctrl+G` (in cell edit / insert) | Revert to the original value / leave the column to its default |
+| `Alt+Enter` (in cell edit / insert) | Insert a line break |
+| `Ctrl+←` / `Ctrl+→`, `Ctrl+W`, `Ctrl+U` (in cell edit / insert) | Jump by word, delete word, clear to line start |
 | `y` / `Y` | Copy cell / row |
 | `w` (in workspace) | Close active tab |
 | `?` | Help overlay |

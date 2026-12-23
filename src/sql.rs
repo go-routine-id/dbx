@@ -135,8 +135,7 @@ pub fn render_value_sql(val: &crate::driver::Value) -> String {
     }
 }
 
-/// Render the user-edited buffer that lives in a modal (`CellEditModalState`
-/// or `InsertRowModalState`). The `__DBX_NULL__` sentinel from `Ctrl+N` is
+/// Render the user-edited buffer of a cell (`CellEditModalState`). The `__DBX_NULL__` sentinel from `Ctrl+N` is
 /// translated to the bare `NULL` keyword; everything else is quoted. Empty
 /// string is intentionally rendered as `''` (a valid empty literal) so
 /// the user can blank out a non-nullable text column when desired.
@@ -202,11 +201,12 @@ pub fn build_where_for_row(
 }
 
 /// Build a generic `INSERT INTO ns.tbl (col, col) VALUES (val, val)` from
-/// a list of `(column_name, Option<buffer>)` pairs. `None` buffers are
+/// a list of `(column_name, Option<literal>)` pairs, the literals already
+/// rendered as SQL. `None` columns are
 /// skipped — the column is omitted from both the column list and the
 /// values list, so the server applies the column's DEFAULT (or NULL when
 /// nullable and no default, or rejects the row when NOT NULL with no
-/// default). `Some(NULL_SENTINEL)` is rendered as the bare `NULL` keyword.
+/// default).
 /// The output syntax is the standard SQL form that PostgreSQL, MySQL,
 /// SQL Server, and SQLite all accept. Driver differences (PG `RETURNING`,
 /// MySQL `LAST_INSERT_ID()`, etc.) are intentionally **not** baked in —
@@ -233,7 +233,7 @@ pub fn build_insert_sql(
         .join(", ");
     let value_list = provided
         .iter()
-        .map(|(_, buf)| render_buffer_sql(buf))
+        .map(|(_, literal)| literal.as_str())
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
@@ -887,8 +887,8 @@ mod tests {
     fn test_build_insert_skips_none_and_quotes_by_dialect() {
         let c = cref("shop", "orders");
         let fields = vec![
-            ("id".to_string(), Some("5".to_string())),
-            ("user_id".to_string(), Some(NULL_SENTINEL.to_string())),
+            ("id".to_string(), Some("'5'".to_string())),
+            ("user_id".to_string(), Some("NULL".to_string())),
             ("note".to_string(), None), // skip → server DEFAULT
         ];
 
