@@ -633,7 +633,10 @@ impl Driver for MssqlDriver {
             escape_ident(&c.namespace.0),
             escape_ident(&c.name)
         );
-        let mut client = self.client.lock().await;
+        // A connection of its own: on the shared one everything else would
+        // wait for the last row, and after a cancel for the rest of the table.
+        // Dropping it hangs up, which stops the server.
+        let mut client = open_client(&self.cfg).await?;
         let mut stream = client
             .query(sql.as_str(), &params)
             .await
@@ -1065,6 +1068,107 @@ fn money_to_value(v: f64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Just enough of a SQL Server: logs anyone in and answers every request
+    /// with nothing, except that reading a table sends one row and then
+    /// stalls. `closed` hears when that connection goes away.
+    async fn stalling_server(closed: tokio::sync::mpsc::Sender<()>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        fn packet(end: bool, body: &[u8]) -> Vec<u8> {
+            let len = (body.len() + 8) as u16;
+            let mut out = vec![4, u8::from(end)];
+            out.extend(len.to_be_bytes());
+            out.extend([0, 0, 1, 0]);
+            out.extend(body);
+            out
+        }
+        const DONE: [u8; 13] = [0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let closed = closed.clone();
+                tokio::spawn(async move {
+                    let mut header = [0; 8];
+                    while stream.read_exact(&mut header).await.is_ok() {
+                        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+                        let mut body = vec![0; len - 8];
+                        stream.read_exact(&mut body).await.unwrap();
+                        let text: String = body.iter().filter(|b| **b != 0).map(|b| *b as char).collect();
+                        let reply = match header[0] {
+                            // Pre-login: version, then "no encryption".
+                            0x12 => packet(
+                                true,
+                                &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF, 16, 0, 0, 0, 0, 0, 2],
+                            ),
+                            // Login: LOGINACK for TDS 7.4 without a name.
+                            0x10 => {
+                                let mut ack = vec![0xAD, 10, 0, 1, 0x74, 0, 0, 4, 0, 16, 0, 0, 0];
+                                ack.extend(DONE);
+                                packet(true, &ack)
+                            }
+                            // One INT column named "a" and the row 7.
+                            _ if text.contains("SELECT * FROM") => {
+                                let rows = [
+                                    0x81, 1, 0, 0, 0, 0, 0, 0, 0, 0x38, 1, b'a', 0, 0xD1, 7, 0, 0, 0,
+                                ];
+                                stream.write_all(&packet(false, &rows)).await.unwrap();
+                                let _ = stream.read(&mut header).await;
+                                closed.send(()).await.unwrap();
+                                return;
+                            }
+                            _ => packet(true, &DONE),
+                        };
+                        stream.write_all(&reply).await.unwrap();
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn test_export_leaves_the_working_connection_free() {
+        let (closed_tx, mut closed) = tokio::sync::mpsc::channel(1);
+        let cfg = ConnectionConfig {
+            name: "stalling".to_string(),
+            driver: crate::config::DriverType::SqlServer,
+            host: "127.0.0.1".to_string(),
+            port: Some(stalling_server(closed_tx).await),
+            user: None,
+            password: None,
+            database: None,
+            socket: None,
+            ssl: false,
+            ssl_mode: Some(SslMode::Disable),
+            ssl_ca: None,
+            ssl_cert: None,
+            ssl_key: None,
+            ssh: None,
+        };
+        let driver = std::sync::Arc::new(MssqlDriver::connect(&cfg).await.unwrap());
+        let (mut sink, mut rows) = RowSink::channel();
+        let exporting = driver.clone();
+        let export = tokio::spawn(async move {
+            let table = CollectionRef { namespace: Namespace("dbo".into()), name: "t".into() };
+            exporting.stream_records(&table, None, &mut sink).await
+        });
+        assert!(matches!(
+            rows.recv().await,
+            Some(crate::driver::RowMessage::Columns(names)) if names == ["a"]
+        ));
+
+        let limit = Duration::from_secs(2);
+        tokio::time::timeout(limit, driver.ping())
+            .await
+            .expect("the export must not hold up other work")
+            .unwrap();
+        // Cancelling hangs up instead of leaving the rest to be read.
+        export.abort();
+        tokio::time::timeout(limit, closed.recv()).await.expect("connection still open").unwrap();
+    }
 
     #[test]
     fn test_escape_ident() {
