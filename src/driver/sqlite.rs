@@ -465,6 +465,18 @@ impl Driver for SqliteDriver {
 
     /// SQLite stores the original `CREATE` text, so the DDL is exact rather
     /// than synthesised from metadata.
+    async fn generated_columns(&self, c: &CollectionRef) -> Result<Vec<String>> {
+        // 2 and 3 are virtual and stored generated columns.
+        sqlx::query_scalar(
+            "SELECT name FROM pragma_table_xinfo(?2, ?1) WHERE hidden IN (2, 3)",
+        )
+            .bind(&c.namespace.0)
+            .bind(&c.name)
+            .fetch_all(&self.pool)
+            .await
+            .with_context(|| format!("failed to read the generated columns of {}", c))
+    }
+
     async fn definition(&self, c: &CollectionRef) -> Result<String> {
         let sql = format!(
             "SELECT sql FROM {}.sqlite_master WHERE name = ?",
@@ -477,7 +489,23 @@ impl Driver for SqliteDriver {
             .with_context(|| format!("failed to fetch DDL for {}", c))?
             .flatten();
 
-        ddl.ok_or_else(|| anyhow!("no DDL recorded for '{}'", c.name))
+        let mut ddl = ddl.ok_or_else(|| anyhow!("no DDL recorded for '{}'", c.name))?;
+
+        // Indexes SQLite made itself, for UNIQUE and PRIMARY KEY, have no SQL.
+        let sql = format!(
+            "SELECT sql FROM {}.sqlite_master \
+             WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL ORDER BY name",
+            escape_ident(&c.namespace.0)
+        );
+        let indexes: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+            .bind(&c.name)
+            .fetch_all(&self.pool)
+            .await
+            .with_context(|| format!("failed to fetch the indexes of {}", c))?;
+        for index in indexes {
+            ddl.push_str(&format!(";\n{index}"));
+        }
+        Ok(ddl)
     }
 
     async fn list_views(&self, ns: &Namespace) -> Result<Vec<Collection>> {

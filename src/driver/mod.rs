@@ -340,6 +340,11 @@ pub trait Driver: Send + Sync {
         false
     }
 
+    /// Columns the table computes from others, which no INSERT may write to.
+    async fn generated_columns(&self, _c: &CollectionRef) -> Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+
     /// DDL capability
     async fn definition(&self, c: &CollectionRef) -> Result<String>;
 

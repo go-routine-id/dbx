@@ -56,6 +56,11 @@ pub struct SqlTarget<'a> {
     pub namespace: Option<&'a str>,
     /// `DriverInfo::name`.
     pub driver_name: &'a str,
+    /// Computed columns, left out of the INSERTs.
+    pub generated: &'a [String],
+    /// PostgreSQL refuses a given id for `GENERATED ALWAYS AS IDENTITY`
+    /// unless the INSERT says so.
+    pub always_identity: bool,
 }
 
 impl SqlTarget<'_> {
@@ -83,21 +88,28 @@ impl SqlTarget<'_> {
 
     fn inserts(&self, columns: &[String], records: &[Record]) -> String {
         let table = self.quoted();
-        let columns = columns
+        let written: Vec<usize> = (0..columns.len())
+            .filter(|&i| !self.generated.contains(&columns[i]))
+            .collect();
+        let columns = written
             .iter()
-            .map(|c| quote_ident(c, self.driver_name))
+            .map(|&i| quote_ident(&columns[i], self.driver_name))
             .collect::<Vec<_>>()
             .join(", ");
+        let overriding = if self.always_identity {
+            " OVERRIDING SYSTEM VALUE"
+        } else {
+            ""
+        };
         records
             .iter()
             .map(|rec| {
-                let values = rec
-                    .values
+                let values = written
                     .iter()
-                    .map(|v| self.literal(v))
+                    .map(|&i| self.literal(rec.values.get(i).unwrap_or(&Value::Null)))
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("INSERT INTO {table} ({columns}) VALUES ({values});\n")
+                format!("INSERT INTO {table} ({columns}){overriding} VALUES ({values});\n")
             })
             .collect()
     }
@@ -148,29 +160,72 @@ impl SqlTarget<'_> {
         if !self.is("postgres") {
             return (before, after);
         }
-        for line in ddl.lines().map(str::trim) {
-            let Some((column, default)) = line.split_once(" DEFAULT nextval('") else {
-                continue;
-            };
-            let Some((sequence, _)) = default.split_once("'::regclass)") else {
-                continue;
-            };
-            // `"name" TYPE …`: the quoted name ends before the type.
-            let Some(end) = column.rfind("\" ") else {
-                continue;
-            };
-            let column = &column[..=end];
-            before.push_str(&format!(
-                "CREATE SEQUENCE IF NOT EXISTS {};\n",
-                sequence.replace("''", "'")
-            ));
+        let table = self.quoted();
+        let mut advance = |sequence: &str, column: &str| {
             after.push_str(&format!(
-                "SELECT setval('{sequence}', (SELECT COALESCE(MAX({column}), 1) FROM {}));\n",
-                self.quoted()
+                "SELECT setval({sequence}, COALESCE(MAX({column}), 1), MAX({column}) IS NOT NULL) FROM {table};\n"
             ));
+        };
+        for line in ddl.lines().map(str::trim) {
+            let Some(name) = leading_ident(line) else {
+                continue;
+            };
+            let column = quote_ident(&name, self.driver_name);
+            if line.contains(" AS IDENTITY") {
+                let text = |t: &str| render_text_sql(t, self.driver_name);
+                advance(
+                    &format!("pg_get_serial_sequence({}, {})", text(&table), text(&name)),
+                    &column,
+                );
+            } else if let Some((_, default)) = line.split_once(" DEFAULT nextval('")
+                && let Some((sequence, _)) = default.split_once("'::regclass)")
+            {
+                before.push_str(&format!(
+                    "CREATE SEQUENCE IF NOT EXISTS {};\n",
+                    sequence.replace("''", "'")
+                ));
+                advance(&format!("'{sequence}'"), &column);
+            }
         }
         (before, after)
     }
+}
+
+/// The identifier a column definition starts with, unquoted.
+fn leading_ident(line: &str) -> Option<String> {
+    let quote = line.chars().next()?;
+    if !matches!(quote, '"' | '`') {
+        return line.split_whitespace().next().map(str::to_string);
+    }
+    let mut name = String::new();
+    let mut rest = line[1..].chars().peekable();
+    while let Some(c) = rest.next() {
+        if c == quote && rest.next_if_eq(&quote).is_none() {
+            return Some(name);
+        }
+        name.push(c);
+    }
+    None
+}
+
+/// The table an export reads, as its tab shows it.
+#[derive(Clone, Debug)]
+pub struct ExportSource {
+    pub table: crate::driver::CollectionRef,
+    pub filter: Option<crate::driver::RowFilter>,
+    pub is_view: bool,
+    /// Headers for when there are no rows to take them from.
+    pub columns: Vec<String>,
+}
+
+/// One export, with everything it needs to run in the background.
+pub struct ExportJob {
+    pub driver: std::sync::Arc<dyn crate::driver::Driver>,
+    pub format: ExportFormat,
+    pub path: String,
+    /// `None` exports `result` instead.
+    pub source: Option<ExportSource>,
+    pub result: Option<(Vec<String>, Vec<Record>)>,
 }
 
 pub struct Exporter;
@@ -228,7 +283,11 @@ impl Exporter {
     }
 
     /// Formats dataset as `INSERT INTO ...` statements for the source database
-    pub fn format_sql_insert(target: &SqlTarget, columns: &[String], records: &[Record]) -> String {
+    pub fn format_sql_insert(
+        target: &SqlTarget,
+        columns: &[String],
+        records: &[Record],
+    ) -> String {
         let mut out = target.header();
         if records.is_empty() || columns.is_empty() {
             out.push_str("-- No records to export\n");
@@ -238,19 +297,19 @@ impl Exporter {
         out
     }
 
-    /// Formats dataset as a restorable dump: the table's DDL (when the driver
-    /// could supply it) followed by one INSERT per row. `ddl = None` happens
-    /// for console-result exports, which have no originating table.
+    /// Formats dataset as a restorable dump: the table's DDL followed by one
+    /// INSERT per row. `Err` says why there is no structure in it: the DDL
+    /// comes with a `DROP TABLE`, which must not go with partial data.
     pub fn format_sql_dump(
         target: &SqlTarget,
-        ddl: Option<&str>,
+        ddl: Result<&str, &str>,
         columns: &[String],
         records: &[Record],
     ) -> String {
         let mut out = target.header();
         let mut after_data = String::new();
-        match ddl.map(str::trim_end).filter(|d| !d.trim().is_empty()) {
-            Some(ddl) => {
+        match ddl.map(str::trim_end) {
+            Ok(ddl) => {
                 let (before, after) = target.sequences(ddl);
                 after_data = after;
                 out.push_str("-- Structure\n");
@@ -262,8 +321,9 @@ impl Exporter {
                 }
                 out.push_str("\n\n-- Data\n");
             }
-            None => {
-                out.push_str("-- Structure unavailable (no source table) — INSERTs only\n\n");
+            Err(reason) => {
+                let reason = reason.replace(['\n', '\r'], " ");
+                out.push_str(&format!("-- No structure ({reason}): INSERTs only\n\n"));
             }
         }
         if records.is_empty() || columns.is_empty() {
@@ -314,6 +374,76 @@ impl Exporter {
         workbook
             .save_to_buffer()
             .context("failed to build the xlsx workbook")
+    }
+
+    /// Build the file for `job` and write it; returns the row count and path.
+    pub async fn run(job: ExportJob) -> Result<(usize, PathBuf)> {
+        let drv = &job.driver;
+        let (columns, records) = match (&job.source, job.result) {
+            (Some(source), _) => {
+                // The whole table in one statement. Page by page would skip
+                // or repeat rows: without an ORDER BY the server may return
+                // them in a different order each time.
+                let all = crate::driver::Page {
+                    offset: 0,
+                    limit: i64::MAX as u64,
+                    filter: source.filter.clone(),
+                };
+                let page = drv.records(&source.table, all).await?;
+                let columns = if page.columns.is_empty() {
+                    source.columns.clone()
+                } else {
+                    page.columns
+                };
+                (columns, page.records)
+            }
+            (None, result) => result.context("no dataset available for export")?,
+        };
+
+        let info = drv.info();
+        let table = job.source.as_ref().map(|s| &s.table);
+        // Only a real table has DDL and generated columns to ask for.
+        let is_sql = drv.console_dialect().is_sql();
+        let wants_sql = matches!(job.format, ExportFormat::SqlInsert | ExportFormat::SqlDump);
+        let mut generated = Vec::new();
+        let mut ddl = Err("not a table".to_string());
+        if let Some(source) = job.source.as_ref().filter(|s| wants_sql && !s.is_view) {
+            generated = drv.generated_columns(&source.table).await?;
+            ddl = drv
+                .definition(&source.table)
+                .await
+                .map_err(|e| format!("could not be read: {e:#}"));
+        }
+        let target = SqlTarget {
+            generated: &generated,
+            always_identity: info.name == "PostgreSQL"
+                && ddl.as_ref().is_ok_and(|d| d.contains(" GENERATED ALWAYS AS IDENTITY")),
+            table: table.map_or("query_result", |t| t.name.as_str()),
+            namespace: table.map(|t| t.namespace.0.as_str()),
+            // Redis and MongoDB have no SQL of their own; their exports stay
+            // MySQL-flavoured.
+            driver_name: if is_sql { &info.name } else { "MySQL" },
+        };
+        let bytes = match job.format {
+            ExportFormat::Csv => Self::format_csv(&columns, &records).into_bytes(),
+            ExportFormat::Json => Self::format_json(&columns, &records)?.into_bytes(),
+            ExportFormat::Xlsx => Self::format_xlsx(&columns, &records)?,
+            ExportFormat::SqlInsert => {
+                Self::format_sql_insert(&target, &columns, &records).into_bytes()
+            }
+            ExportFormat::SqlDump => {
+                let ddl = match &job.source {
+                    None => Err("a query result".to_string()),
+                    Some(s) if s.filter.is_some() => Err("only the filtered rows".to_string()),
+                    Some(s) if s.is_view => Err("a view".to_string()),
+                    Some(_) => ddl,
+                };
+                let ddl = ddl.as_deref().map_err(String::as_str);
+                Self::format_sql_dump(&target, ddl, &columns, &records).into_bytes()
+            }
+        };
+        let path = Self::save_bytes_to_file(&job.path, &bytes)?;
+        Ok((records.len(), path))
     }
 
     /// Expands `~` to the user's home directory and writes content to disk
@@ -515,7 +645,7 @@ mod tests {
     }
 
     fn target<'a>(driver_name: &'a str, table: &'a str) -> SqlTarget<'a> {
-        SqlTarget { table, namespace: Some("shop"), driver_name }
+        SqlTarget { table, namespace: Some("shop"), driver_name, generated: &[], always_identity: false }
     }
 
     #[test]
@@ -556,14 +686,29 @@ mod tests {
         let recs = [Record { values: vec![Value::Int(7)] }];
         let dump = Exporter::format_sql_dump(
             &target("PostgreSQL", "t"),
-            Some(ddl),
+            Ok(ddl),
             &["id".to_string()],
             &recs,
         );
         let at = |text: &str| dump.find(text).unwrap_or_else(|| panic!("no {text} in {dump}"));
         assert!(at("DROP TABLE") < at("CREATE SEQUENCE IF NOT EXISTS t_id_seq;"));
         assert!(at("CREATE SEQUENCE") < at("CREATE TABLE"));
-        assert!(at("VALUES (7)") < at("SELECT setval('t_id_seq', (SELECT COALESCE(MAX(\"id\"), 1) FROM"));
+        assert!(at("VALUES (7)") < at("SELECT setval('t_id_seq', COALESCE(MAX(\"id\"), 1)"));
+    }
+
+    #[test]
+    fn test_postgres_dump_handles_identity_and_generated_columns() {
+        let ddl = "CREATE TABLE shop.t (\n    id integer NOT NULL GENERATED ALWAYS AS IDENTITY,\n    \"Dbl\" integer GENERATED ALWAYS AS ((id * 2)) STORED\n);";
+        let recs = [Record { values: vec![Value::Int(7), Value::Int(14)] }];
+        let cols = ["id", "Dbl"].map(String::from);
+        let dump = Exporter::format_sql_dump(
+            &SqlTarget { generated: &cols[1..], always_identity: true, ..target("PostgreSQL", "t") },
+            Ok(ddl),
+            &cols,
+            &recs,
+        );
+        assert!(dump.contains(r#"("id") OVERRIDING SYSTEM VALUE VALUES (7);"#), "{dump}");
+        assert!(dump.contains(r#"setval(pg_get_serial_sequence('"shop"."t"', 'id')"#), "{dump}");
     }
 
     #[test]
@@ -589,7 +734,7 @@ mod tests {
         let recs = vec![Record { values: vec![Value::Int(1)] }];
         let dump = Exporter::format_sql_dump(
             &target("MySQL", "users"),
-            Some("CREATE TABLE `users` (`id` int)"),
+            Ok("CREATE TABLE `users` (`id` int)"),
             &cols,
             &recs,
         );
@@ -599,7 +744,7 @@ mod tests {
         assert!(dump.contains("INSERT INTO `users` (`id`) VALUES (1);"));
 
         // A DDL already ending in `;` is left alone.
-        let dump = Exporter::format_sql_dump(&target("MySQL", "users"), Some("CREATE TABLE t (id int);"), &cols, &recs);
+        let dump = Exporter::format_sql_dump(&target("MySQL", "users"), Ok("CREATE TABLE t (id int);"), &cols, &recs);
         assert!(dump.contains("CREATE TABLE t (id int);\n"));
         assert!(!dump.contains(";;"));
     }
@@ -608,8 +753,8 @@ mod tests {
     fn test_sql_dump_without_ddl_falls_back_to_inserts() {
         let cols = vec!["id".to_string()];
         let recs = vec![Record { values: vec![Value::Int(1)] }];
-        let dump = Exporter::format_sql_dump(&target("MySQL", "query_result"), None, &cols, &recs);
-        assert!(dump.contains("Structure unavailable"));
+        let dump = Exporter::format_sql_dump(&target("MySQL", "query_result"), Err("a query result"), &cols, &recs);
+        assert!(dump.contains("No structure (a query result)"));
         assert!(dump.contains("INSERT INTO `query_result` (`id`) VALUES (1);"));
         assert!(!dump.contains("DROP TABLE"));
     }

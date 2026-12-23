@@ -156,7 +156,7 @@ Global:
 | `alt+f` / `ctrl+s`             | Saved query collections / save current   |
 | `ctrl+t`                       | Search all objects                       |
 | `ctrl+r`                       | Reconnect after a dropped connection     |
-| `ctrl+e`                       | Export the active result                 |
+| `ctrl+e`                       | Export the whole table (with its filter) or the console result |
 | `?`                            | Help popup (scrolls; two columns if wide) |
 | `q`                            | Quit / back                              |
 

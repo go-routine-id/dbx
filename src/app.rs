@@ -200,6 +200,8 @@ pub struct App {
     erd_gen_rx: Option<tokio::sync::mpsc::Receiver<ErdGenResult>>,
     /// One-shot startup update check. `Some(latest)` means a newer release.
     update_check_rx: Option<tokio::sync::mpsc::Receiver<Option<String>>>,
+    /// The export running in the background: row count and path when done.
+    export_rx: Option<tokio::sync::mpsc::Receiver<anyhow::Result<(usize, PathBuf)>>>,
     /// Console query running in the background, if any.
     query_run: Option<QueryRun>,
     /// Confirmation dialog for destructive delete on a saved connection.
@@ -276,6 +278,7 @@ impl App {
             picker_test_rx: None,
             erd_gen_rx: None,
             update_check_rx: None,
+            export_rx: None,
             query_run: None,
             confirm_delete_modal: None,
             mode: ScreenMode::Picker,
@@ -1716,8 +1719,12 @@ impl App {
                                         format: default_fmt,
                                         target_path: path.into(),
                                         active_field: 0,
-                                        default_table_name: t.collection.name.clone(),
-                                        collection: Some(t.collection.clone()),
+                                        source: Some(crate::export::ExportSource {
+                                            table: t.collection.clone(),
+                                            filter: t.row_filter.clone(),
+                                            is_view: t.read_only,
+                                            columns: t.page.columns.clone(),
+                                        }),
                                         confirm_overwrite: false,
                                     });
                                 }
@@ -1729,8 +1736,7 @@ impl App {
                                             format: default_fmt,
                                             target_path: path.into(),
                                             active_field: 0,
-                                            default_table_name: "query_result".to_string(),
-                                            collection: None,
+                                            source: None,
                                             confirm_overwrite: false,
                                         });
                                     } else {
@@ -3710,8 +3716,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         if key.code == KeyCode::Enter {
                             let format = modal.format;
                             let target_path = modal.target_path.text();
-                            let table_name = modal.default_table_name.clone();
-                            let collection = modal.collection.clone();
+                            let source = modal.source.clone();
                             let confirm_overwrite = modal.confirm_overwrite;
 
                             // Overwrite guard: if the target file already exists,
@@ -3736,98 +3741,35 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 continue;
                             }
 
-                            // Extract current active dataset
-                            let export_data: Option<(Vec<String>, Vec<crate::driver::Record>)> = if let Some(tab) = exp.active_tab() {
-                                match tab {
-                                    WorkspaceTab::Table(t) => Some((t.page.columns.clone(), t.page.records.clone())),
-                                    WorkspaceTab::Console(c) => c.last_result.as_ref().map(|res| (res.columns.clone(), res.records.clone())),
-                                    WorkspaceTab::Erd(_) => None,
-                                }
-                            } else {
-                                None
-                            };
-
-                            if let Some((cols, recs)) = export_data {
-                                // A dump includes the table's DDL; fetch it
-                                // now — a console result has no source table,
-                                // and a failed lookup degrades to INSERTs only.
-                                let ddl: Option<String> = if format == ExportFormat::SqlDump {
-                                    match &collection {
-                                        Some(cref) => match drv.definition(cref).await {
-                                            Ok(d) => Some(d),
-                                            Err(e) => {
-                                                app.toasts.push(
-                                                    ToastKind::Warning,
-                                                    format!("could not fetch DDL — exporting INSERTs only: {e:#}"),
-                                                );
-                                                None
-                                            }
-                                        },
-                                        None => None,
-                                    }
-                                } else {
-                                    None
-                                };
-
-                                // Redis and MongoDB have no SQL of their own;
-                                // their exports stay MySQL-flavoured.
-                                let info = drv.info();
-                                let sql_target = crate::export::SqlTarget {
-                                    table: &table_name,
-                                    namespace: collection.as_ref().map(|c| c.namespace.0.as_str()),
-                                    driver_name: if drv.console_dialect().is_sql() {
-                                        &info.name
-                                    } else {
-                                        "MySQL"
-                                    },
-                                };
-                                let content: Result<Vec<u8>, String> = match format {
-                                    ExportFormat::Csv => {
-                                        Ok(Exporter::format_csv(&cols, &recs).into_bytes())
-                                    }
-                                    ExportFormat::Json => Exporter::format_json(&cols, &recs)
-                                        .map(String::into_bytes)
-                                        .map_err(|e| format!("JSON export error: {e:#}")),
-                                    ExportFormat::SqlInsert => Ok(Exporter::format_sql_insert(
-                                        &sql_target,
-                                        &cols,
-                                        &recs,
-                                    )
-                                    .into_bytes()),
-                                    ExportFormat::SqlDump => Ok(Exporter::format_sql_dump(
-                                        &sql_target,
-                                        ddl.as_deref(),
-                                        &cols,
-                                        &recs,
-                                    )
-                                    .into_bytes()),
-                                    ExportFormat::Xlsx => Exporter::format_xlsx(&cols, &recs)
-                                        .map_err(|e| format!("xlsx export error: {e:#}")),
-                                };
-
-                                match content {
-                                    Ok(bytes) => {
-                                        match Exporter::save_bytes_to_file(&target_path, &bytes) {
-                                            Ok(saved_path) => {
-                                                app.toasts.push(
-                                                    ToastKind::Success,
-                                                    format!("exported {} rows to {}", recs.len(), saved_path.display()),
-                                                );
-                                                exp.export_modal = None;
-                                            }
-                                            Err(e) => {
-                                                app.toasts.push(ToastKind::Error, format!("failed to save export file: {e:#}"));
-                                            }
-                                        }
-                                    }
-                                    Err(e) => {
-                                        app.toasts.push(ToastKind::Error, e);
-                                    }
-                                }
-                            } else {
-                                app.toasts.push(ToastKind::Error, "no dataset available for export".to_string());
-                                exp.export_modal = None;
+                            if app.export_rx.is_some() {
+                                app.toasts.push(
+                                    ToastKind::Info,
+                                    "an export is still running".to_string(),
+                                );
+                                continue;
                             }
+                            let result = match exp.active_tab() {
+                                Some(WorkspaceTab::Console(c)) => c
+                                    .last_result
+                                    .as_ref()
+                                    .map(|res| (res.columns.clone(), res.records.clone())),
+                                _ => None,
+                            };
+                            let job = crate::export::ExportJob {
+                                driver: drv.clone(),
+                                format,
+                                path: target_path,
+                                source,
+                                result,
+                            };
+                            // A whole table can take a while; keep drawing.
+                            let (tx, rx) = tokio::sync::mpsc::channel(1);
+                            tokio::spawn(async move {
+                                let _ = tx.send(Exporter::run(job).await).await;
+                            });
+                            app.export_rx = Some(rx);
+                            app.toasts.push(ToastKind::Info, "exporting...".to_string());
+                            exp.export_modal = None;
                             continue;
                         }
                     }
@@ -6147,6 +6089,28 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     }
                 }
             }
+            if let Some(rx) = &mut app.export_rx {
+                let outcome = match rx.try_recv() {
+                    Ok(outcome) => Some(outcome),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        Some(Err(anyhow::anyhow!("it stopped unexpectedly")))
+                    }
+                };
+                if let Some(outcome) = outcome {
+                    app.export_rx = None;
+                    match outcome {
+                        Ok((rows, path)) => app.toasts.push(
+                            ToastKind::Success,
+                            format!("exported {rows} rows to {}", path.display()),
+                        ),
+                        Err(e) => app
+                            .toasts
+                            .push(ToastKind::Error, format!("export failed: {e:#}")),
+                    }
+                }
+            }
+
             // Poll the startup update check. Only surface a toast when a
             // newer version actually exists — up-to-date / failed checks stay
             // silent so they don't nag on every launch.

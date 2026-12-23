@@ -549,6 +549,19 @@ impl Driver for MySqlDriver {
         self.tx_conn.lock().await.is_some()
     }
 
+    async fn generated_columns(&self, c: &CollectionRef) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT CAST(column_name AS CHAR) FROM information_schema.columns \
+             WHERE table_schema = ? AND table_name = ? \
+               AND (extra LIKE '%VIRTUAL GENERATED%' OR extra LIKE '%STORED GENERATED%')",
+        )
+            .bind(&c.namespace.0)
+            .bind(&c.name)
+            .fetch_all(&self.pool)
+            .await
+            .with_context(|| format!("failed to read the generated columns of {}", c))
+    }
+
     async fn definition(&self, c: &CollectionRef) -> Result<String> {
         let sql = format!("SHOW CREATE TABLE {}.{}", escape_ident(&c.namespace.0), escape_ident(&c.name));
         let row = sqlx::query(AssertSqlSafe(sql.as_str()))

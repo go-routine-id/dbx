@@ -30,10 +30,8 @@ pub struct ExportModalState {
     pub format: ExportFormat,
     pub target_path: TextInput,
     pub active_field: usize, // 0: Format selector, 1: Path input
-    pub default_table_name: String,
-    /// Source table when exporting from a table tab — a SQL dump uses it to
-    /// fetch the DDL. None for console-result exports.
-    pub collection: Option<CollectionRef>,
+    /// The table to export in full; `None` for a console result.
+    pub source: Option<crate::export::ExportSource>,
     /// Set when the user pressed Enter on an existing path and we asked them
     /// to confirm overwriting. Cleared when the modal is (re)opened.
     pub confirm_overwrite: bool,
@@ -3242,7 +3240,7 @@ fn render_export_modal(
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1), // Format selector
-            Constraint::Length(1), // Spacing
+            Constraint::Length(1), // What gets exported
             Constraint::Length(3), // Path input box
             Constraint::Length(1), // Help hints
         ])
@@ -3264,6 +3262,21 @@ fn render_export_modal(
         format_spans.push(Span::styled(format!("{radio}{}] ", fmt.name().split(" (").next().unwrap_or_default()), style));
     }
     f.render_widget(Paragraph::new(Line::from(format_spans)), chunks[0]);
+
+    let rows = match &modal.source {
+        None => "the query result".to_string(),
+        Some(crate::export::ExportSource { filter: None, .. }) => "the whole table".to_string(),
+        Some(crate::export::ExportSource { filter: Some(f), .. }) if f.op.needs_value() => {
+            format!("all where {} {} {}", f.column, f.op.label(), f.value)
+        }
+        Some(crate::export::ExportSource { filter: Some(f), .. }) => {
+            format!("all where {} {}", f.column, f.op.label())
+        }
+    };
+    f.render_widget(
+        Paragraph::new(Span::styled(format!(" Rows:   {rows}"), theme.dim())),
+        chunks[1],
+    );
 
     // 2. Path input box
     let path_border = if modal.active_field == 1 { theme.accent() } else { theme.border() };
