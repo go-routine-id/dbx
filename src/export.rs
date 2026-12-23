@@ -69,7 +69,10 @@ impl Exporter {
                 .values
                 .iter()
                 .map(|val| match val {
+                    // NULL is an empty field, an empty string a quoted one,
+                    // so importing the file gives both back.
                     Value::Null => String::new(),
+                    Value::String(text) if text.is_empty() => "\"\"".to_string(),
                     _ => escape_csv_field(&val.display_str()),
                 })
                 .collect::<Vec<_>>()
@@ -316,13 +319,20 @@ pub fn resolve_path(path_str: &str) -> Result<PathBuf> {
 
 /// Parse a CSV string into rows of fields, honouring double-quoted fields
 /// (quotes, commas and doubled `""` inside quotes), multi-line quoted
-/// fields (RFC 4180), UTF-8 BOM and CRLF. Blank lines are skipped.
-pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
+/// fields (RFC 4180), UTF-8 BOM and CRLF. Rows without any value are skipped.
+/// `None` is a field with nothing in it; a quoted empty one is `Some("")`.
+pub fn parse_csv(content: &str) -> Vec<Vec<Option<String>>> {
+    fn take(field: &mut String, quoted: &mut bool) -> Option<String> {
+        let present = std::mem::take(quoted) || !field.is_empty();
+        let text = std::mem::take(field);
+        present.then_some(text)
+    }
     let content = content.trim_start_matches('\u{feff}');
     let mut rows = Vec::new();
     let mut row = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
+    let mut quoted = false;
 
     let mut chars = content.chars().peekable();
     while let Some(c) = chars.next() {
@@ -340,14 +350,17 @@ pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
             continue;
         }
         match c {
-            '"' => in_quotes = true,
-            ',' => row.push(std::mem::take(&mut field)),
+            '"' => {
+                in_quotes = true;
+                quoted = true;
+            }
+            ',' => row.push(take(&mut field, &mut quoted)),
             '\n' => {
-                row.push(std::mem::take(&mut field));
+                row.push(take(&mut field, &mut quoted));
                 // Taken even when blank, or its empty field would shift the
                 // next row by one column.
                 let done = std::mem::take(&mut row);
-                if done.iter().any(|f| !f.is_empty()) {
+                if done.iter().any(Option::is_some) {
                     rows.push(done);
                 }
             }
@@ -356,9 +369,9 @@ pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
         }
     }
     // Last line (no trailing newline).
-    if !field.is_empty() || !row.is_empty() {
-        row.push(std::mem::take(&mut field));
-        if row.iter().any(|f| !f.is_empty()) {
+    if !field.is_empty() || quoted || !row.is_empty() {
+        row.push(take(&mut field, &mut quoted));
+        if row.iter().any(Option::is_some) {
             rows.push(row);
         }
     }
@@ -369,25 +382,37 @@ pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
 mod tests {
     use super::*;
 
+    fn some(text: &str) -> Option<String> {
+        Some(text.to_string())
+    }
+
+    #[test]
+    fn test_csv_round_trip_keeps_null_and_empty_string_apart() {
+        let cols = ["a", "b"].map(String::from);
+        let recs = [Record { values: vec![Value::Null, Value::String(String::new())] }];
+        let rows = parse_csv(&Exporter::format_csv(&cols, &recs));
+        assert_eq!(rows[1], [None, some("")]);
+    }
+
     #[test]
     fn test_parse_csv_blank_line_does_not_shift_the_next_row() {
         let rows = parse_csv("a,b\n1,2\n\n3,4\n");
-        assert_eq!(rows, [["a", "b"], ["1", "2"], ["3", "4"]]);
+        assert_eq!(rows, [["a", "b"], ["1", "2"], ["3", "4"]].map(|r| r.map(some)));
     }
 
     #[test]
     fn test_parse_csv_basic() {
         let rows = parse_csv("a,b,c\n1,2,3\n");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0], vec!["a".to_string(), "b".to_string(), "c".to_string()]);
-        assert_eq!(rows[1], vec!["1".to_string(), "2".to_string(), "3".to_string()]);
+        assert_eq!(rows[0], vec![some("a"), some("b"), some("c")]);
+        assert_eq!(rows[1], vec![some("1"), some("2"), some("3")]);
     }
 
     #[test]
     fn test_parse_csv_quoted_fields() {
         // Commas and quotes inside double-quoted fields survive.
         let rows = parse_csv("\"a,b\",\"say \"\"hi\"\"\"\nx,y\n");
-        assert_eq!(rows[0], vec!["a,b".to_string(), "say \"hi\"".to_string()]);
+        assert_eq!(rows[0], vec![some("a,b"), some("say \"hi\"")]);
         // Blank lines skipped.
         assert_eq!(parse_csv("a\n\nb\n").len(), 2);
     }
@@ -396,16 +421,16 @@ mod tests {
     fn test_parse_csv_multiline_bom_crlf() {
         // UTF-8 BOM stripped from the first header cell.
         let rows = parse_csv("\u{feff}id,name\n1,x\n");
-        assert_eq!(rows[0][0], "id");
+        assert_eq!(rows[0][0], some("id"));
 
         // RFC 4180 multi-line quoted field survives as one field.
         let rows = parse_csv("a,b\nx,\"line1\nline2\"\n");
         assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1][1], "line1\nline2");
+        assert_eq!(rows[1][1], some("line1\nline2"));
 
         // CRLF handled.
         let rows = parse_csv("a,b\r\n1,2\r\n");
-        assert_eq!(rows[1], vec!["1".to_string(), "2".to_string()]);
+        assert_eq!(rows[1], vec![some("1"), some("2")]);
     }
 
     #[test]

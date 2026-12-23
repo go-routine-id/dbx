@@ -423,12 +423,12 @@ impl InsertRowModalState {
     }
 }
 
-/// State for the CSV-import modal (`Ctrl+Shift+I` on a table tab). Enter
+/// State for the CSV-import modal (`Alt+I` on a table tab). Enter
 /// parses the file; a second Enter (once `parsed`) inserts the rows.
 #[derive(Clone, Debug)]
 pub struct ImportCsvModalState {
     pub path: TextInput,
-    pub rows: Vec<Vec<String>>,
+    pub rows: Vec<Vec<Option<String>>>,
     pub parsed: bool,
 }
 
@@ -2526,7 +2526,10 @@ fn render_import_csv_modal(f: &mut Frame, area: Rect, modal: &ImportCsvModalStat
         let mut lines = Vec::new();
         for row in modal.rows.iter().skip(1).take(5) {
             lines.push(Line::from(Span::styled(
-                row.join(" | ").replace('\n', "⏎"),
+                row.iter()
+                    .map(|v| v.as_deref().unwrap_or("NULL").replace('\n', "⏎"))
+                    .collect::<Vec<_>>()
+                    .join(" | "),
                 theme.base(),
             )));
         }
@@ -2910,7 +2913,7 @@ fn render_workspace(f: &mut Frame, area: Rect, state: &mut ExplorerState, theme:
                 let footer_text = if console.focused_subpane == query::ConsoleSubpane::Result {
                     " [Ctrl+Enter/F5] Run Query | [v] row detail  [y] copy  [Ctrl+F] find  [Tab] editor  [w] Close Console Tab"
                 } else {
-                    " [Ctrl+Enter/F5] Run Query | [Tab] Switch Subpane | [w] Close Console Tab"
+                    " [Ctrl+Enter/F5] Run Query | [Tab] Switch Subpane | [Alt+W] Close Console Tab"
                 };
                 let p = Paragraph::new(Span::styled(footer_text, theme.dim()));
                 f.render_widget(p, chunks[2]);

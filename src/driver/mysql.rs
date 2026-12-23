@@ -457,7 +457,9 @@ impl Driver for MySqlDriver {
             &mut *pooled
         };
         let use_sql = format!("USE {}", escape_ident(&ns.0));
-        let _ = sqlx::query(AssertSqlSafe(use_sql.as_str())).execute(&mut *conn).await;
+        // `raw_sql` here and for BEGIN: MySQL refuses both as prepared
+        // statements (error 1295), which is how `sqlx::query` sends them.
+        let _ = sqlx::raw_sql(AssertSqlSafe(use_sql.as_str())).execute(&mut *conn).await;
 
         let start = Instant::now();
         let trimmed = query.trim_start();
@@ -498,7 +500,8 @@ impl Driver for MySqlDriver {
                 execution_time: elapsed,
             })
         } else {
-            let res = sqlx::query(AssertSqlSafe(query))
+            // Unprepared, so SAVEPOINT, LOCK TABLES and the like work too.
+            let res = sqlx::raw_sql(AssertSqlSafe(query))
                 .execute(&mut *conn)
                 .await
                 .with_context(|| format!("statement execution failed: {}", query))?;
@@ -519,7 +522,7 @@ impl Driver for MySqlDriver {
             anyhow::bail!("a transaction is already open");
         }
         let mut conn = self.pool.acquire().await.context("failed to acquire connection from pool")?;
-        sqlx::query("BEGIN").execute(&mut *conn).await.context("failed to BEGIN")?;
+        sqlx::raw_sql("BEGIN").execute(&mut *conn).await.context("failed to BEGIN")?;
         *guard = Some(conn);
         Ok(())
     }
@@ -527,14 +530,14 @@ impl Driver for MySqlDriver {
     async fn commit_tx(&self) -> Result<()> {
         let mut conn = self.tx_conn.lock().await.take()
             .context("no transaction is open")?;
-        sqlx::query("COMMIT").execute(&mut *conn).await.context("failed to COMMIT")?;
+        sqlx::raw_sql("COMMIT").execute(&mut *conn).await.context("failed to COMMIT")?;
         Ok(())
     }
 
     async fn rollback_tx(&self) -> Result<()> {
         let mut conn = self.tx_conn.lock().await.take()
             .context("no transaction is open")?;
-        sqlx::query("ROLLBACK").execute(&mut *conn).await.context("failed to ROLLBACK")?;
+        sqlx::raw_sql("ROLLBACK").execute(&mut *conn).await.context("failed to ROLLBACK")?;
         Ok(())
     }
 

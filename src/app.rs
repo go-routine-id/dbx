@@ -48,13 +48,13 @@ use crate::keymap::{
     PICKER_HINTS,
 };
 use crate::actions::{
-    QueryRun, RunScope, collect_schema, erd_menu_item_at, finish_console_query,
+    QueryRun, RunScope, collect_schema, erd_menu_item_at, finish_console_query, import_csv_rows,
     open_collection_tab,
     retry_console_query,
     open_tree_node, refresh_table_page, run_erd_menu_action, start_console_query, step_column,
 };
 use crate::sql::{
-    build_insert_literal_sql, build_insert_row_sql, build_insert_sql, build_where_for_row,
+    build_insert_row_sql, build_insert_sql, build_where_for_row,
     generate_alter_sql, generate_create_sql, quote_ident,
     render_buffer_sql, render_value_sql, single_row_suffix,
 };
@@ -1949,10 +1949,13 @@ impl App {
                                         KeyCode::Char('[') => switch_tab(exp, -1),
                                         KeyCode::Char(']') => switch_tab(exp, 1),
                                     KeyCode::Char('i')
-                                        if key.modifiers.contains(KeyModifiers::CONTROL)
-                                            && key.modifiers.contains(KeyModifiers::SHIFT) =>
+                                        if key.modifiers == KeyModifiers::ALT
+                                            || key.modifiers.contains(
+                                                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                                            ) =>
                                     {
-                                        // Ctrl+Shift+I: import rows from a CSV file.
+                                        // Alt+I, or Ctrl+Shift+I where the terminal
+                                        // can tell it from Tab: import rows from a CSV file.
                                         exp.import_csv_modal = Some(
                                             crate::ui::screens::explorer::ImportCsvModalState {
                                                 path: Default::default(),
@@ -4133,7 +4136,11 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
 
                     // Object search (Ctrl+T): open the overlay and fetch every
                     // collection across all namespaces into the result list.
-                    if exp.object_search.is_none()
+                    // In a console the same key toggles autocommit, below.
+                    let in_console = exp.focused_pane == FocusedPane::Workspace
+                        && matches!(exp.active_tab(), Some(WorkspaceTab::Console(_)));
+                    if !in_console
+                        && exp.object_search.is_none()
                         && exp.ddl_popup.is_none()
                         && exp.export_modal.is_none()
                         && exp.cell_edit_modal.is_none()
@@ -4444,86 +4451,37 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         .is_some_and(|m| m.parsed)
                         && key.code == KeyCode::Enter
                     {
-                        let snapshot = {
-                            let m = exp.import_csv_modal.as_ref().unwrap();
-                            Some((
-                                m.rows.clone(),
-                                exp.active_tab().and_then(|t| match t {
-                                        WorkspaceTab::Table(t) => Some(t.collection.clone()),
-                                        _ => None,
-                                    }),
-                                ))
+                        let Some(modal) = exp.import_csv_modal.take() else {
+                            continue;
                         };
-                        if let Some((rows, Some(cref))) = snapshot {
-                            // Need a header row + at least one data row.
-                            if rows.len() < 2 || rows[0].is_empty() {
+                        let Some(WorkspaceTab::Table(tab)) = exp.active_tab() else {
+                            continue;
+                        };
+                        let cref = tab.collection.clone();
+                        let result = import_csv_rows(
+                            drv,
+                            &cref,
+                            &tab.column_meta,
+                            &modal.rows,
+                            app.autocommit,
+                        )
+                        .await;
+                        app.tx_active = drv.in_tx().await;
+                        match result {
+                            Ok(count) => {
+                                let pending = if app.tx_active {
+                                    " (not committed: F6 in a console commits, F7 rolls back)"
+                                } else {
+                                    ""
+                                };
                                 app.toasts.push(
-                                    ToastKind::Error,
-                                    "CSV has no data rows (need a header + at least one row)".to_string(),
+                                    ToastKind::Success,
+                                    format!("imported {count} rows{pending}"),
                                 );
-                                exp.import_csv_modal = None;
-                                continue;
                             }
-                            let drv_clone = drv.clone();
-                            let driver_name = drv.info().name.clone();
-                            let headers = rows.first().cloned().unwrap_or_default();
-                            let mut inserted = 0u64;
-                            let mut fail: Option<String> = None;
-                            for row in rows.iter().skip(1) {
-                                if row.len() != headers.len() {
-                                    fail = Some(format!(
-                                        "column count mismatch ({} vs {}) at row {}",
-                                        row.len(),
-                                        headers.len(),
-                                        inserted + 2
-                                    ));
-                                    break;
-                                }
-                                let sql = build_insert_literal_sql(
-                                    &cref.name,
-                                    &headers,
-                                    row,
-                                    &driver_name,
-                                );
-                                match drv_clone.execute(&cref.namespace, &sql).await {
-                                    Ok(_) => inserted += 1,
-                                    Err(e) => {
-                                        // Just the cause: the full chain starts
-                                        // with the statement and gets cut off
-                                        // before the reason.
-                                        fail = Some(format!(
-                                            "row {}: {}",
-                                            inserted + 2,
-                                            e.root_cause()
-                                        ));
-                                        break;
-                                    }
-                                }
-                            }
-                            exp.import_csv_modal = None;
-                            match fail {
-                                Some(e) => {
-                                    app.toasts.push(
-                                        ToastKind::Error,
-                                        format!("import failed after {inserted} rows: {e}"),
-                                    );
-                                    // The rows before the bad one are in.
-                                    if inserted > 0 {
-                                        refresh_table_page(exp, drv, &cref).await;
-                                    }
-                                }
-                                None => {
-                                    app.toasts.push(
-                                        ToastKind::Success,
-                                        format!("imported {inserted} rows"),
-                                    );
-                                    // Refresh the table tab.
-                                    refresh_table_page(exp, drv, &cref).await;
-                                }
-                            }
-                        } else {
-                            exp.import_csv_modal = None;
+                            Err(e) => app.toasts.push(ToastKind::Error, e),
                         }
+                        refresh_table_page(exp, drv, &cref).await;
                         continue;
                     }
 

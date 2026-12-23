@@ -609,6 +609,73 @@ pub fn looks_like_disconnect(err: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::import_csv_rows;
+    use crate::driver::{CollectionRef, Driver, Namespace, Page};
+    use std::sync::Arc;
+
+    /// A SQLite file with `t(id pk, name not null, note)`, and its cleanup.
+    async fn sqlite(tag: &str) -> (Arc<dyn Driver>, CollectionRef, std::path::PathBuf) {
+        let path = std::env::temp_dir().join(format!("dbx_{tag}_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        std::fs::File::create(&path).unwrap();
+        let cfg = toml::from_str(&format!(
+            "name = 't'\ndriver = 'sqlite'\ndatabase = '{}'",
+            path.display()
+        ))
+        .unwrap();
+        let drv = crate::driver::connect_driver(&cfg).await.unwrap();
+        let ns = Namespace("main".to_string());
+        drv.execute(&ns, "CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT NOT NULL, note TEXT)")
+            .await
+            .unwrap();
+        (drv, CollectionRef { namespace: ns, name: "t".to_string() }, path)
+    }
+
+    async fn import(drv: &Arc<dyn Driver>, t: &CollectionRef, csv: &str, auto: bool) -> Result<u64, String> {
+        let columns = drv.collection_meta(t).await.unwrap().columns;
+        import_csv_rows(drv, t, &columns, &crate::export::parse_csv(csv), auto).await
+    }
+
+    async fn dump(drv: &Arc<dyn Driver>, t: &CollectionRef) -> Vec<String> {
+        let page = Page { offset: 0, limit: 50, filter: None };
+        let rows = drv.records(t, page).await.unwrap().records;
+        rows.iter()
+            .map(|r| r.values.iter().map(crate::sql::render_value_sql).collect::<Vec<_>>().join(","))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn test_import_is_all_or_nothing_and_keeps_nulls() {
+        let (drv, t, path) = sqlite("import").await;
+        let err = import(&drv, &t, "id,name,note\n1,a,x\n1,b,y\n", true).await.unwrap_err();
+        assert!(err.starts_with("nothing imported: row 3:"), "{err}");
+        assert!(dump(&drv, &t).await.is_empty());
+        assert!(!drv.in_tx().await);
+
+        // Empty: generated key, '' where NULL is not allowed, NULL elsewhere.
+        assert_eq!(import(&drv, &t, "id,name,note\n,,\"\"\n7,b,\n", true).await, Ok(2));
+        assert_eq!(dump(&drv, &t).await, ["'1','',''", "'7','b',NULL"]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn test_import_joins_an_open_transaction() {
+        let (drv, t, path) = sqlite("import_tx").await;
+        drv.begin_tx().await.unwrap();
+        drv.execute(&t.namespace, "INSERT INTO t VALUES (1, 'mine', NULL)").await.unwrap();
+        assert!(import(&drv, &t, "id,name\n2,a\n1,b\n", true).await.is_err());
+        assert!(drv.in_tx().await);
+        assert_eq!(import(&drv, &t, "id,name\n3,c\n", true).await, Ok(1));
+        drv.commit_tx().await.unwrap();
+        assert_eq!(dump(&drv, &t).await, ["'1','mine',NULL", "'3','c',NULL"]);
+
+        // Autocommit off: left open for the user to decide.
+        assert_eq!(import(&drv, &t, "id,name\n4,d\n", false).await, Ok(1));
+        drv.rollback_tx().await.unwrap();
+        assert_eq!(dump(&drv, &t).await.len(), 2);
+        let _ = std::fs::remove_file(path);
+    }
+
     #[test]
     fn test_looks_like_disconnect() {
         for (msg, want) in [
@@ -645,6 +712,124 @@ pub async fn collect_schema(
         }
     }
     out
+}
+
+/// The fields of one CSV row as SQL literals, `None` leaving the column out.
+///
+/// An empty CSV field is NULL, except where that can't be stored: a primary
+/// key is left to the database to generate, and a NOT NULL column gets an
+/// empty string.
+fn csv_row_fields(
+    headers: &[String],
+    row: &[Option<String>],
+    columns: &[crate::driver::ColumnMeta],
+    driver_name: &str,
+) -> Vec<(String, Option<String>)> {
+    headers
+        .iter()
+        .zip(row)
+        .map(|(header, value)| {
+            let meta = columns.iter().find(|c| c.name.eq_ignore_ascii_case(header));
+            let literal = match (value, meta) {
+                (Some(text), _) => Some(crate::sql::render_text_sql(text, driver_name)),
+                (None, Some(c)) if c.is_primary_key => None,
+                (None, Some(c)) if !c.is_nullable => Some("''".to_string()),
+                (None, _) => Some("NULL".to_string()),
+            };
+            (header.clone(), literal)
+        })
+        .collect()
+}
+
+/// Insert parsed CSV `rows` (header first) into `cref`, all or nothing.
+///
+/// With `autocommit` the import runs in a transaction of its own. Without it,
+/// or when the user already has a transaction open, the rows join that one
+/// and stay uncommitted; a failure then undoes only the import. A database
+/// without transactions keeps the rows before the bad one, and the message
+/// says so.
+pub async fn import_csv_rows(
+    drv: &Arc<dyn crate::driver::Driver>,
+    cref: &crate::driver::CollectionRef,
+    columns: &[crate::driver::ColumnMeta],
+    rows: &[Vec<Option<String>>],
+    autocommit: bool,
+) -> Result<u64, String> {
+    let driver_name = drv.info().name;
+    let ns = &cref.namespace;
+    let Some((header, data)) = rows.split_first().filter(|(_, data)| !data.is_empty()) else {
+        return Err("CSV has no data rows (need a header + at least one row)".to_string());
+    };
+    let headers: Vec<String> = header
+        .iter()
+        .map(|h| h.clone().unwrap_or_default().trim().to_string())
+        .collect();
+    // Everything that can be checked is checked before touching the table.
+    let mut statements = Vec::with_capacity(data.len());
+    for (i, row) in data.iter().enumerate() {
+        if row.len() != headers.len() {
+            return Err(format!(
+                "nothing imported: row {} has {} values, the header has {}",
+                i + 2,
+                row.len(),
+                headers.len()
+            ));
+        }
+        let fields = csv_row_fields(&headers, row, columns, &driver_name);
+        let sql = crate::sql::build_insert_sql(cref, &fields, &driver_name)
+            .ok_or_else(|| format!("nothing imported: row {} has no values", i + 2))?;
+        statements.push(sql);
+    }
+
+    let sql_server = driver_name == "SQL Server";
+    let transactional = driver_name != "ClickHouse";
+    let joined = transactional && drv.in_tx().await;
+    if joined {
+        let savepoint = if sql_server {
+            "SAVE TRANSACTION dbx_import"
+        } else {
+            "SAVEPOINT dbx_import"
+        };
+        drv.execute(ns, savepoint)
+            .await
+            .map_err(|e| format!("nothing imported: {}", e.root_cause()))?;
+    } else if transactional {
+        drv.begin_tx()
+            .await
+            .map_err(|e| format!("nothing imported: {}", e.root_cause()))?;
+    }
+
+    for (i, sql) in statements.iter().enumerate() {
+        let Err(e) = drv.execute(ns, sql).await else {
+            continue;
+        };
+        // Just the cause: the full chain starts with the statement and gets
+        // cut off before the reason.
+        let cause = format!("row {}: {}", i + 2, e.root_cause());
+        if !transactional {
+            return Err(format!("import stopped, {i} rows were kept. {cause}"));
+        }
+        let undone = if !joined {
+            drv.rollback_tx().await
+        } else {
+            let rollback = if sql_server {
+                "ROLLBACK TRANSACTION dbx_import"
+            } else {
+                "ROLLBACK TO SAVEPOINT dbx_import"
+            };
+            drv.execute(ns, rollback).await.map(|_| ())
+        };
+        return Err(match undone {
+            Ok(()) => format!("nothing imported: {cause}"),
+            Err(undo) => format!("import failed and could not be undone ({}): {cause}", undo.root_cause()),
+        });
+    }
+    if transactional && !joined && autocommit {
+        drv.commit_tx()
+            .await
+            .map_err(|e| format!("import could not be committed: {}", e.root_cause()))?;
+    }
+    Ok(data.len() as u64)
 }
 
 /// Run one action from the ERD node context menu. Shared by the keyboard

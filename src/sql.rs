@@ -120,6 +120,18 @@ pub fn escape_string_literal(s: &str) -> String {
     s.replace('\'', "''")
 }
 
+/// `text` as a quoted SQL literal in the driver's dialect: MySQL and
+/// ClickHouse also read `\\` as an escape inside strings.
+pub fn render_text_sql(text: &str, driver_name: &str) -> String {
+    let escaped = escape_string_literal(text);
+    let lower = driver_name.to_lowercase();
+    if ["mysql", "maria", "clickhouse"].iter().any(|d| lower.contains(d)) {
+        format!("'{}'", escaped.replace('\\', "\\\\"))
+    } else {
+        format!("'{escaped}'")
+    }
+}
+
 /// Render a single `Value` as the right-hand side of `col = ...` or as a
 /// WHERE-clause comparison value. NULL is the keyword `NULL` (never
 /// quoted, never escaped — this is the standard SQL semantics shared by
@@ -266,30 +278,6 @@ pub fn build_insert_row_sql(
     format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({value_list});")
 }
 
-
-
-/// Build an INSERT where every value is a quoted string literal — used by
-/// CSV import so a cell whose text happens to equal the `__DBX_NULL__`
-/// sentinel is inserted as that literal, never as SQL NULL.
-pub fn build_insert_literal_sql(
-    table: &str,
-    columns: &[String],
-    values: &[String],
-    driver_name: &str,
-) -> String {
-    let q_tbl = quote_ident(table, driver_name);
-    let col_list = columns
-        .iter()
-        .map(|c| quote_ident(c, driver_name))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let val_list = values
-        .iter()
-        .map(|v| format!("'{}'", escape_string_literal(v)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({val_list});")
-}
 
 
 /// Build ALTER TABLE statements from the schema-edit operations, using the
@@ -827,6 +815,12 @@ mod tests {
         assert_eq!(single_row_suffix("PostgreSQL 15.3"), "");
         assert_eq!(single_row_suffix("Microsoft SQL Server 2019"), "");
         assert_eq!(single_row_suffix("SQLite 3.45"), "");
+    }
+
+    #[test]
+    fn test_render_text_sql_escapes_backslashes_where_they_are_special() {
+        assert_eq!(render_text_sql(r"C:\new's", "MySQL"), r"'C:\\new''s'");
+        assert_eq!(render_text_sql(r"C:\new", "PostgreSQL"), r"'C:\new'");
     }
 
     #[test]
