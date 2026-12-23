@@ -87,7 +87,7 @@ binary lives in a root-owned directory, re-run it with `sudo`. Your config
 | ✅ | Result grid with paging + CSV / SQL export |
 | ✅ | DDL popup (table definition, indexes, foreign keys) |
 | ✅ | **ERD view rendered in-terminal** — braille canvas with crow's-foot notation, pannable |
-| ✅ | In-place data editing: `Enter` to edit cell, `i` to insert row, `Backspace` to delete (with SQL preview) |
+| ✅ | In-place data editing: `Enter` to edit cell, `i` to insert row, `x` to delete (with SQL preview) |
 | ✅ | `NULL` assignment via `Ctrl+N` on nullable columns |
 | ✅ | Confirm-before-delete for saved connections |
 | ✅ | Contextual autocomplete (tables, columns, keywords) with `Enter` / `Tab` to accept |
@@ -196,13 +196,13 @@ and the rest of the app just works.
 | `Enter` / `Space` | Open / expand tree node |
 | `i` (in table tab) | Insert a new row |
 | `Enter` (on cell, in table tab) | Edit cell |
-| `Backspace` (on row, in table tab) | Delete row (with SQL confirm) |
+| `x` (on row, in table tab) | Delete row (with SQL confirm) |
 | `Ctrl+N` (in cell edit / insert) | Set cell to `NULL` (nullable columns only) |
 | `Ctrl+G` (in cell edit / insert) | Revert to the original value / leave the column to its default |
 | `Alt+Enter` (in cell edit / insert) | Insert a line break |
 | `Ctrl+←` / `Ctrl+→`, `Ctrl+W`, `Ctrl+U` (in cell edit / insert) | Jump by word, delete word, clear to line start |
 | `y` / `Y` | Copy cell / row |
-| `w` (in workspace) | Close active tab |
+| `w` / `Alt+W` | Close active tab (`Alt+W` also from the console editor) |
 | `?` | Help overlay |
 
 ### Mouse

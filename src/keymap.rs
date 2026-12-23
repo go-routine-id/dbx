@@ -67,7 +67,12 @@ pub fn explorer_status_hints(
             hints.push(("Tab", "pane"));
         }
     }
-    // Universal tail — true in every context.
+    // In the console editor letters are text, so the tail differs there.
+    if matches!(ctx, HintContext::Console) {
+        hints.push(("Alt+W", "close tab"));
+        hints.push(("Esc", "back"));
+        return hints;
+    }
     hints.push(("w", "close tab"));
     hints.push(("Esc", "back"));
     hints.push(("?", "help"));
@@ -84,11 +89,11 @@ pub const PICKER_HELP_BINDINGS: [(&str, &str); 7] = [
     ("Esc", "close popup / back"),
 ];
 
-pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 65] = [
+pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 66] = [
     ("Tab", "toggle focus between Explorer tree & Workspace / subpane"),
     ("c", "open new SQL Query Console tab"),
     ("g", "open In-Terminal ERD diagram for selected database"),
-    ("Ctrl+T", "search all objects / jump to a table"),
+    ("Ctrl+T (outside a console)", "search all objects / jump to a table"),
     ("Ctrl+Enter / Alt+Enter", "run the statement under the cursor"),
     ("F5", "run every statement in the console"),
     ("Home / End (in editor)", "jump to start / end of line (also Ctrl+A / Ctrl+E)"),
@@ -98,7 +103,7 @@ pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 65] = [
     ("Enter / Tab / Esc (suggestions open)", "accept the highlighted suggestion / dismiss the list"),
     ("Esc (while running)", "cancel the query in flight"),
     ("Ctrl+R", "reconnect after a dropped connection"),
-    ("Ctrl+Shift+I", "import rows from a CSV file into the active table"),
+    ("Alt+I / Ctrl+Shift+I", "import rows from a CSV file into the active table (all or nothing)"),
     ("Alt+H", "open query history for this connection"),
     ("Alt+F", "open saved query collections"),
     ("Ctrl+S", "save current query to a collection"),
@@ -120,11 +125,12 @@ pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 65] = [
     ("s", "sort data grid by active column (asc → desc → off)"),
     ("< / > (in table tab)", "shrink / grow the focused column's width (or Alt+drag a header separator)"),
     ("/ / Ctrl+F (in table tab)", "open the filter modal: column → operator → value, Enter applies, Ctrl+X clears"),
-    ("y / c", "copy active cell value to system clipboard"),
+    ("y", "copy active cell value to system clipboard"),
     ("Y / Ctrl+Y", "copy active row (Y: JSON · Ctrl+Y: TSV)"),
     ("y / c (in row detail)", "copy the highlighted column's value"),
     ("Y / Ctrl+Y (in row detail)", "copy the expanded row (JSON / TSV)"),
     ("Ctrl+E", "open export dialog (CSV, JSON, SQL INSERT, SQL dump, xlsx)"),
+    ("Ctrl+X (while exporting)", "cancel the export; no file is written"),
     ("e / Enter", "edit active cell value (shows safe SQL confirmation)"),
     ("Ctrl+N / Ctrl+G (in cell edit / insert)", "set to NULL / revert to the original value or default"),
     ("Alt+Enter (in cell edit / insert)", "insert a line break"),
@@ -149,7 +155,7 @@ pub const EXPLORER_HELP_BINDINGS: [(&str, &str); 65] = [
     ("y (in DDL popup)", "copy the shown DDL to the clipboard"),
     ("j/k · ↑/↓ (in DDL popup)", "scroll the DDL (PgUp/PgDn jump a screenful)"),
     ("n / p", "next / previous page in data grid"),
-    ("w", "close active workspace tab"),
+    ("w / Alt+W", "close active workspace tab (Alt+W also from the console editor)"),
 ];
 
 #[cfg(test)]
@@ -204,11 +210,17 @@ mod tests {
     }
 
     #[test]
-    fn status_hints_always_end_with_universal_keys() {
+    fn status_hints_console_does_not_offer_letters_the_editor_types() {
+        let hints = explorer_status_hints(HintContext::Console, true);
+        assert!(hints.contains(&("Alt+W", "close tab")));
+        assert!(!hints.iter().any(|(k, _)| *k == "w" || *k == "?"));
+    }
+
+    #[test]
+    fn status_hints_end_with_universal_keys_outside_the_console() {
         for ctx in [
             HintContext::Tree,
             HintContext::Table,
-            HintContext::Console,
             HintContext::Erd,
         ] {
             let hints = explorer_status_hints(ctx, true);

@@ -43,7 +43,8 @@ use mongodb::options::ClientOptions;
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, RowFilter, Value,
+    FilterOp, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, RowFilter, RowSink,
+    Value,
 };
 use crate::config::{ConnectionConfig, SslMode};
 
@@ -379,6 +380,49 @@ impl Driver for MongoDriver {
             page_size: page.limit,
             total_records,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let coll = self
+            .client
+            .database(&c.namespace.0)
+            .collection::<Document>(&c.name);
+        let filter = filter.map(row_filter_to_doc).transpose()?.unwrap_or_default();
+
+        // Documents needn't share fields, and the header comes before the
+        // first row, so one pass collects the names and a second the data.
+        let mut columns: Vec<String> = Vec::new();
+        let mut known = std::collections::HashSet::new();
+        for pass in 0..2 {
+            let mut cursor = coll
+                .find(filter.clone())
+                .sort(doc! { "_id": 1 })
+                .await
+                .with_context(|| format!("failed to fetch documents from {}", c))?;
+            while cursor.advance().await? {
+                let document = cursor.deserialize_current()?;
+                for key in document.keys().filter(|key| !known.contains(*key)) {
+                    if pass == 1 {
+                        bail!("field '{key}' was added during the export, try again");
+                    }
+                    columns.push(key.clone());
+                }
+                if pass == 0 {
+                    known.extend(columns[known.len()..].iter().cloned());
+                } else {
+                    out.row(doc_to_record(&document, &columns)).await?;
+                }
+            }
+            if pass == 0 && !columns.is_empty() {
+                out.columns(columns.clone()).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn execute(&self, ns: &Namespace, query: &str) -> Result<QueryResult> {

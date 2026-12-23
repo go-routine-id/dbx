@@ -22,7 +22,7 @@ use async_trait::async_trait;
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, Namespace, Page, QueryResult, Record, RecordPage, RowFilter, Value,
+    FilterOp, Namespace, Page, QueryResult, Record, RecordPage, RowFilter, RowSink, Value,
 };
 use crate::config::{ConnectionConfig, SslMode};
 
@@ -507,15 +507,15 @@ impl ClickHouseDriver {
         url
     }
 
-    /// Blocking HTTP POST of `sql`; returns the response body. Runs inside
+    /// Blocking HTTP POST of `sql`; returns the response. Runs inside
     /// `spawn_blocking` because ureq is synchronous.
-    fn http_post(
+    fn http_request(
         agent: ureq::Agent,
         url: String,
         user: String,
         password: Option<String>,
         sql: String,
-    ) -> Result<String> {
+    ) -> Result<ureq::Response> {
         let mut req = agent
             .post(&url)
             .set("X-ClickHouse-User", &user)
@@ -524,9 +524,7 @@ impl ClickHouseDriver {
             .set("X-ClickHouse-Key", password.as_deref().unwrap_or(""));
         req = req.set("Content-Type", "text/plain; charset=utf-8");
         match req.send_string(&sql) {
-            Ok(resp) => resp
-                .into_string()
-                .context("failed to read ClickHouse response body"),
+            Ok(resp) => Ok(resp),
             // ClickHouse reports query errors as non-2xx with a plain-text
             // body ("Code: 62. DB::Exception: ...") — surface it verbatim.
             Err(ureq::Error::Status(code, resp)) => {
@@ -535,6 +533,19 @@ impl ClickHouseDriver {
             }
             Err(e) => Err(anyhow!("ClickHouse request failed: {e}")),
         }
+    }
+
+    /// [`Self::http_request`], returning the whole response body.
+    fn http_post(
+        agent: ureq::Agent,
+        url: String,
+        user: String,
+        password: Option<String>,
+        sql: String,
+    ) -> Result<String> {
+        Self::http_request(agent, url, user, password, sql)?
+            .into_string()
+            .context("failed to read ClickHouse response body")
     }
 
     /// POST `sql` and parse the FORMAT JSON response into columns + records.
@@ -600,6 +611,10 @@ impl ClickHouseDriver {
 impl Driver for ClickHouseDriver {
     fn info(&self) -> DriverInfo {
         self.info.clone()
+    }
+
+    fn console_dialect(&self) -> crate::driver::ConsoleDialect {
+        crate::driver::ConsoleDialect::BackslashSql
     }
 
     fn capabilities(&self) -> Capabilities {
@@ -767,6 +782,64 @@ impl Driver for ClickHouseDriver {
         })
     }
 
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let where_clause = filter.map(filter_clause).transpose()?.unwrap_or_default();
+        let sql = format!(
+            "SELECT * FROM {}.{}{where_clause} FORMAT JSONCompactEachRowWithNamesAndTypes",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name)
+        );
+        let (agent, url) = (self.agent.clone(), self.url(None));
+        let (user, password) = (self.user.clone(), self.password.clone());
+        // ureq blocks, so the body is read on its own thread. That thread
+        // stops at the next line once this future, and `lines`, are gone.
+        let (tx, mut lines) = tokio::sync::mpsc::channel::<Result<String>>(16);
+        tokio::task::spawn_blocking(move || {
+            let body = match Self::http_request(agent, url, user, password, sql) {
+                Ok(response) => std::io::BufReader::new(response.into_reader()),
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            };
+            for line in std::io::BufRead::lines(body) {
+                let line = line.context("failed to read ClickHouse response body");
+                let failed = line.is_err();
+                if tx.blocking_send(line).is_err() || failed {
+                    return;
+                }
+            }
+        });
+
+        // Names, types, then one array per row.
+        let mut header: Vec<Vec<String>> = Vec::new();
+        while let Some(line) = lines.recv().await {
+            let line = line.with_context(|| format!("failed to fetch records for {}", c))?;
+            if line.is_empty() {
+                continue;
+            }
+            // An error halfway arrives as plain text among the rows.
+            let unexpected = || anyhow!("ClickHouse: {}", line.trim());
+            if header.len() < 2 {
+                header.push(serde_json::from_str(&line).map_err(|_| unexpected())?);
+                if header.len() == 2 {
+                    out.columns(header[0].clone()).await?;
+                }
+                continue;
+            }
+            let row: Vec<serde_json::Value> =
+                serde_json::from_str(&line).map_err(|_| unexpected())?;
+            let values = header[1].iter().zip(&row).map(|(ty, v)| json_to_value(ty, v)).collect();
+            out.row(Record { values }).await?;
+        }
+        Ok(())
+    }
+
     async fn execute(&self, ns: &Namespace, query: &str) -> Result<QueryResult> {
         let start = Instant::now();
 
@@ -899,6 +972,78 @@ mod tests {
     /// Parse a canned FORMAT JSON body the way a real server would send it.
     fn parse(body: &str) -> (Vec<String>, Vec<Record>) {
         parse_json_response(body).expect("canned response must parse")
+    }
+
+    /// A server that answers one request with `body`.
+    fn driver_answering(body: &'static str) -> ClickHouseDriver {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.ends_with(b"WithNamesAndTypes") {
+                let n = stream.read(&mut chunk).unwrap();
+                assert!(n > 0, "the query must ask for the streaming format");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                .unwrap();
+        });
+        ClickHouseDriver {
+            agent: ureq::agent(),
+            base_url,
+            user: "default".to_string(),
+            password: None,
+            database: None,
+            info: DriverInfo { name: "ClickHouse".to_string(), server_version: String::new(), query_language: String::new() },
+        }
+    }
+
+    async fn streamed(body: &'static str) -> (Result<()>, Vec<String>, Vec<Record>) {
+        let table = CollectionRef { namespace: Namespace("db".into()), name: "t".into() };
+        let (mut sink, mut rx) = RowSink::channel();
+        let sent = async {
+            driver_answering(body).stream_records(&table, None, &mut sink).await?;
+            sink.finish().await
+        };
+        let received = async {
+            let (mut columns, mut records) = (Vec::new(), Vec::new());
+            while let Some(message) = rx.recv().await {
+                match message {
+                    crate::driver::RowMessage::Columns(names) => columns = names,
+                    crate::driver::RowMessage::Rows(rows) => records.extend(rows),
+                    crate::driver::RowMessage::Done => break,
+                }
+            }
+            (columns, records)
+        };
+        let (sent, (columns, records)) = tokio::join!(sent, received);
+        (sent, columns, records)
+    }
+
+    #[tokio::test]
+    async fn test_stream_records_reads_rows_line_by_line() {
+        let (sent, columns, records) = streamed(concat!(
+            "[\"id\", \"s\"]\n[\"UInt64\", \"Nullable(String)\"]\n",
+            "[1, \"a\\nb\"]\n[2, null]\n",
+        ))
+        .await;
+        sent.unwrap();
+        assert_eq!(columns, ["id", "s"]);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].values[1].display_str(), "a\nb");
+        assert!(matches!(records[1].values[1], Value::Null));
+    }
+
+    #[tokio::test]
+    async fn test_stream_records_reports_an_error_halfway() {
+        let (sent, ..) = streamed(
+            "[\"id\"]\n[\"UInt64\"]\n[1]\nCode: 241. DB::Exception: Memory limit exceeded\n",
+        )
+        .await;
+        assert!(sent.unwrap_err().to_string().contains("Memory limit exceeded"));
     }
 
     #[test]

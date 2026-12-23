@@ -1,8 +1,11 @@
 //! Editable text buffer with a real caret: insertion and deletion anywhere,
 //! word jumps, multi-line values and soft wrapping. Holds state only; the
-//! owning modal decides how the wrapped rows are painted.
+//! owning modal decides how the wrapped rows are painted. Reads as a `&str`,
+//! so a field can switch from `String` without touching its readers.
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::Span;
 use unicode_width::UnicodeWidthChar;
 
 /// Assumed wrap width until the first draw reports the real one.
@@ -11,10 +14,37 @@ const DEFAULT_WRAP_WIDTH: usize = 80;
 #[derive(Clone, Debug)]
 pub struct TextInput {
     chars: Vec<char>,
+    /// `chars` as a string, kept in step by every mutation.
+    text: String,
     /// Caret position as an index into `chars` (0..=len).
     cursor: usize,
     /// Cells per row at the last draw, so Up/Down follow the rows on screen.
     wrap_width: usize,
+}
+
+impl Default for TextInput {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl From<String> for TextInput {
+    fn from(text: String) -> Self {
+        Self::new(&text)
+    }
+}
+
+impl std::ops::Deref for TextInput {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.text
+    }
+}
+
+impl std::fmt::Display for TextInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
 }
 
 impl TextInput {
@@ -24,16 +54,62 @@ impl TextInput {
         Self {
             cursor: chars.len(),
             chars,
+            text: text.to_string(),
             wrap_width: DEFAULT_WRAP_WIDTH,
         }
     }
 
     pub fn text(&self) -> String {
-        self.chars.iter().collect()
+        self.text.clone()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.chars.is_empty()
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// The text on either side of the caret.
+    pub fn split_at_caret(&self) -> (String, String) {
+        let (before, after) = self.chars.split_at(self.cursor);
+        (before.iter().collect(), after.iter().collect())
+    }
+
+    /// Same caret over a row of bullets, for painting a secret.
+    pub fn masked(&self) -> Self {
+        let mut masked = Self::new(&"•".repeat(self.chars.len()));
+        masked.cursor = self.cursor;
+        masked
+    }
+
+    /// The value on one line with the caret highlighted, scrolled so the
+    /// caret stays inside `width` cells.
+    pub fn line_spans(&self, width: usize, style: Style) -> Vec<Span<'static>> {
+        let caret = self.chars.get(self.cursor).map_or(' ', |&c| visible_char(c));
+        let mut used = caret.width().unwrap_or(1).max(1);
+        let mut start = self.cursor;
+        while start > 0 && used + cell_width(self.chars[start - 1]) <= width {
+            start -= 1;
+            used += cell_width(self.chars[start]);
+        }
+        let mut end = (self.cursor + 1).min(self.chars.len());
+        while end < self.chars.len() && used + cell_width(self.chars[end]) <= width {
+            used += cell_width(self.chars[end]);
+            end += 1;
+        }
+        let text = |range: &[char]| range.iter().map(|&c| visible_char(c)).collect::<String>();
+        vec![
+            Span::styled(text(&self.chars[start..self.cursor]), style),
+            Span::styled(caret.to_string(), style.add_modifier(Modifier::REVERSED)),
+            Span::styled(
+                text(self.chars.get(self.cursor + 1..end).unwrap_or_default()),
+                style,
+            ),
+        ]
+    }
+
+    /// [`Self::handle_key`] for a single-line field: Up, Down and Enter are
+    /// left to the form around it.
+    pub fn edit_line(&mut self, key: KeyEvent) -> bool {
+        !matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::Enter) && self.handle_key(key)
     }
 
     /// The caret is on the first (`up`) or last wrapped row, so moving
@@ -57,6 +133,7 @@ impl TextInput {
         let n = added.len();
         self.chars.splice(self.cursor..self.cursor, added);
         self.cursor += n;
+        self.text = self.chars.iter().collect();
     }
 
     /// Apply an editing key. Returns false when the key is not an editing key.
@@ -97,6 +174,7 @@ impl TextInput {
             KeyCode::Char(c) if !ctrl => self.insert_char(c),
             _ => return false,
         }
+        self.text = self.chars.iter().collect();
         true
     }
 
@@ -288,6 +366,24 @@ mod tests {
         assert_eq!(t.caret(5), (0, 2));
         tap(&mut t, KeyCode::Up);
         assert_eq!(t.caret(5), (0, 0));
+    }
+
+    #[test]
+    fn test_line_spans_keep_the_caret_in_view() {
+        let shown = |t: &TextInput| {
+            t.line_spans(5, Style::default())
+                .iter()
+                .map(|s| s.content.to_string())
+                .collect::<Vec<_>>()
+        };
+        let mut t = TextInput::new("abcdefgh");
+        assert_eq!(shown(&t), ["efgh", " ", ""]);
+        tap(&mut t, KeyCode::Home);
+        assert_eq!(shown(&t), ["", "a", "bcde"]);
+        assert_eq!(shown(&t.masked()), ["", "•", "••••"]);
+        // Up/Down/Enter belong to the surrounding form.
+        assert!(!t.edit_line(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)));
+        assert_eq!(&*t, "abcdefgh");
     }
 
     #[test]

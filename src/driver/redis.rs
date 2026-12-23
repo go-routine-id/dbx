@@ -26,7 +26,7 @@ use async_trait::async_trait;
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    Namespace, Page, QueryResult, Record, RecordPage, Value,
+    Namespace, Page, QueryResult, Record, RecordPage, RowFilter, RowSink, Value,
 };
 use crate::config::{ConnectionConfig, SslMode};
 
@@ -312,6 +312,17 @@ fn parse_db(ns: &Namespace) -> Result<i64> {
         .with_context(|| format!("'{ns}' is not a Redis namespace (expected dbN)"))
 }
 
+const KEY_COLUMNS: [&str; 4] = ["key", "type", "ttl", "value"];
+
+/// The MATCH pattern for the keys of one collection.
+fn collection_pattern(name: &str) -> String {
+    if name == ROOT_COLLECTION {
+        "*".to_string()
+    } else {
+        format!("{}:*", escape_match_pattern(name))
+    }
+}
+
 pub struct RedisDriver {
     /// Connection parameters with the db index zeroed; each cached manager
     /// gets a copy with its own db filled in.
@@ -511,6 +522,118 @@ impl RedisDriver {
             }
         }
         Ok((keys, cursor == 0))
+    }
+
+    /// One row per key: name, type, TTL and a preview of the value.
+    async fn describe_keys(&self, db: i64, slice: &[String]) -> Result<Vec<Record>> {
+        let mut conn = self.conn_for(db).await?;
+
+        // Pass 1: TYPE + PTTL for every key in the page (one round trip).
+        let mut meta_pipe = ::redis::pipe();
+        for k in slice {
+            meta_pipe.cmd("TYPE").arg(k).cmd("PTTL").arg(k);
+        }
+        let meta: Vec<::redis::Value> = if slice.is_empty() {
+            Vec::new()
+        } else {
+            meta_pipe
+                .query_async(&mut conn)
+                .await
+                .context("TYPE/PTTL pipeline failed")?
+        };
+
+        // Pass 2: length + sampled items per key (exactly two replies per
+        // key, so chunking below stays aligned).
+        let mut val_pipe = ::redis::pipe();
+        let mut kinds: Vec<String> = Vec::with_capacity(slice.len());
+        for (i, k) in slice.iter().enumerate() {
+            let kind = match meta.get(2 * i) {
+                Some(::redis::Value::SimpleString(s)) => s.clone(),
+                _ => "unknown".to_string(),
+            };
+            kinds.push(kind.clone());
+            match kind.as_str() {
+                "string" => {
+                    val_pipe.cmd("STRLEN").arg(k).cmd("GET").arg(k);
+                }
+                "list" => {
+                    val_pipe.cmd("LLEN").arg(k).cmd("LRANGE").arg(k).arg(0).arg(PREVIEW_ITEMS - 1);
+                }
+                "set" => {
+                    val_pipe.cmd("SCARD").arg(k).cmd("SRANDMEMBER").arg(k).arg(PREVIEW_ITEMS);
+                }
+                "zset" => {
+                    val_pipe
+                        .cmd("ZCARD")
+                        .arg(k)
+                        .cmd("ZRANGE")
+                        .arg(k)
+                        .arg(0)
+                        .arg(PREVIEW_ITEMS - 1)
+                        .arg("WITHSCORES");
+                }
+                "hash" => {
+                    val_pipe.cmd("HLEN").arg(k).cmd("HGETALL").arg(k);
+                }
+                "stream" => {
+                    val_pipe
+                        .cmd("XLEN")
+                        .arg(k)
+                        .cmd("XRANGE")
+                        .arg(k)
+                        .arg("-")
+                        .arg("+")
+                        .arg("COUNT")
+                        .arg(PREVIEW_ITEMS);
+                }
+                // Module/unknown type: OBJECT ENCODING works on any key, so
+                // the preview still says something useful.
+                _ => {
+                    val_pipe.cmd("OBJECT").arg("ENCODING").arg(k);
+                    val_pipe.cmd("OBJECT").arg("ENCODING").arg(k);
+                }
+            }
+        }
+        let vals: Vec<::redis::Value> = if slice.is_empty() {
+            Vec::new()
+        } else {
+            val_pipe
+                .query_async(&mut conn)
+                .await
+                .context("value preview pipeline failed")?
+        };
+
+        let mut records = Vec::with_capacity(slice.len());
+        for (i, key) in slice.iter().enumerate() {
+            let ttl = match meta.get(2 * i + 1) {
+                // -1 = no expiry → NULL; -2 = key vanished mid-scan → NULL.
+                Some(::redis::Value::Int(ms)) if *ms >= 0 => Value::Int(*ms),
+                _ => Value::Null,
+            };
+            let len = match vals.get(2 * i) {
+                Some(::redis::Value::Int(n)) => Some(*n),
+                _ => None,
+            };
+            let items = vals.get(2 * i + 1).cloned().unwrap_or(::redis::Value::Nil);
+            let preview = if kinds[i] == "unknown" {
+                // The two OBJECT ENCODING replies are identical; show it.
+                match redis_value(&items) {
+                    Value::String(enc) => format!("(encoding: {enc})"),
+                    _ => "(no preview)".to_string(),
+                }
+            } else {
+                value_preview(&kinds[i], len, &items)
+            };
+            records.push(Record {
+                values: vec![
+                    Value::String(key.clone()),
+                    Value::String(kinds[i].clone()),
+                    ttl,
+                    Value::String(preview),
+                ],
+            });
+        }
+        Ok(records)
     }
 
     /// Render one command reply into a `QueryResult` grid.
@@ -757,11 +880,7 @@ impl Driver for RedisDriver {
     /// one for this driver.
     async fn records(&self, c: &CollectionRef, page: Page) -> Result<RecordPage> {
         let db = parse_db(&c.namespace)?;
-        let pattern = if c.name == ROOT_COLLECTION {
-            "*".to_string()
-        } else {
-            format!("{}:*", escape_match_pattern(&c.name))
-        };
+        let pattern = collection_pattern(&c.name);
         let (mut keys, complete) = self.scan_keys(db, Some(&pattern)).await?;
         if c.name == ROOT_COLLECTION {
             keys.retain(|k| key_group(k).is_none());
@@ -776,121 +895,60 @@ impl Driver for RedisDriver {
             .take(page.limit as usize)
             .collect();
 
-        let mut conn = self.conn_for(db).await?;
-
-        // Pass 1: TYPE + PTTL for every key in the page (one round trip).
-        let mut meta_pipe = ::redis::pipe();
-        for k in &slice {
-            meta_pipe.cmd("TYPE").arg(k).cmd("PTTL").arg(k);
-        }
-        let meta: Vec<::redis::Value> = if slice.is_empty() {
-            Vec::new()
-        } else {
-            meta_pipe
-                .query_async(&mut conn)
-                .await
-                .context("TYPE/PTTL pipeline failed")?
-        };
-
-        // Pass 2: length + sampled items per key (exactly two replies per
-        // key, so chunking below stays aligned).
-        let mut val_pipe = ::redis::pipe();
-        let mut kinds: Vec<String> = Vec::with_capacity(slice.len());
-        for (i, k) in slice.iter().enumerate() {
-            let kind = match meta.get(2 * i) {
-                Some(::redis::Value::SimpleString(s)) => s.clone(),
-                _ => "unknown".to_string(),
-            };
-            kinds.push(kind.clone());
-            match kind.as_str() {
-                "string" => {
-                    val_pipe.cmd("STRLEN").arg(k).cmd("GET").arg(k);
-                }
-                "list" => {
-                    val_pipe.cmd("LLEN").arg(k).cmd("LRANGE").arg(k).arg(0).arg(PREVIEW_ITEMS - 1);
-                }
-                "set" => {
-                    val_pipe.cmd("SCARD").arg(k).cmd("SRANDMEMBER").arg(k).arg(PREVIEW_ITEMS);
-                }
-                "zset" => {
-                    val_pipe
-                        .cmd("ZCARD")
-                        .arg(k)
-                        .cmd("ZRANGE")
-                        .arg(k)
-                        .arg(0)
-                        .arg(PREVIEW_ITEMS - 1)
-                        .arg("WITHSCORES");
-                }
-                "hash" => {
-                    val_pipe.cmd("HLEN").arg(k).cmd("HGETALL").arg(k);
-                }
-                "stream" => {
-                    val_pipe
-                        .cmd("XLEN")
-                        .arg(k)
-                        .cmd("XRANGE")
-                        .arg(k)
-                        .arg("-")
-                        .arg("+")
-                        .arg("COUNT")
-                        .arg(PREVIEW_ITEMS);
-                }
-                // Module/unknown type: OBJECT ENCODING works on any key, so
-                // the preview still says something useful.
-                _ => {
-                    val_pipe.cmd("OBJECT").arg("ENCODING").arg(k);
-                    val_pipe.cmd("OBJECT").arg("ENCODING").arg(k);
-                }
-            }
-        }
-        let vals: Vec<::redis::Value> = if slice.is_empty() {
-            Vec::new()
-        } else {
-            val_pipe
-                .query_async(&mut conn)
-                .await
-                .context("value preview pipeline failed")?
-        };
-
-        let mut records = Vec::with_capacity(slice.len());
-        for (i, key) in slice.iter().enumerate() {
-            let ttl = match meta.get(2 * i + 1) {
-                // -1 = no expiry → NULL; -2 = key vanished mid-scan → NULL.
-                Some(::redis::Value::Int(ms)) if *ms >= 0 => Value::Int(*ms),
-                _ => Value::Null,
-            };
-            let len = match vals.get(2 * i) {
-                Some(::redis::Value::Int(n)) => Some(*n),
-                _ => None,
-            };
-            let items = vals.get(2 * i + 1).cloned().unwrap_or(::redis::Value::Nil);
-            let preview = if kinds[i] == "unknown" {
-                // The two OBJECT ENCODING replies are identical; show it.
-                match redis_value(&items) {
-                    Value::String(enc) => format!("(encoding: {enc})"),
-                    _ => "(no preview)".to_string(),
-                }
-            } else {
-                value_preview(&kinds[i], len, &items)
-            };
-            records.push(Record {
-                values: vec![
-                    Value::String(key.clone()),
-                    Value::String(kinds[i].clone()),
-                    ttl,
-                    Value::String(preview),
-                ],
-            });
-        }
+        let records = self.describe_keys(db, &slice).await?;
 
         Ok(RecordPage {
-            columns: vec!["key".into(), "type".into(), "ttl".into(), "value".into()],
+            columns: KEY_COLUMNS.map(String::from).to_vec(),
             records,
             page: page.offset.checked_div(page.limit).unwrap_or(0),
             page_size: page.limit,
             total_records: total,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        use std::hash::{BuildHasher, RandomState};
+
+        if filter.is_some() {
+            return Err(anyhow!("Redis keys can't be filtered"));
+        }
+        let db = parse_db(&c.namespace)?;
+        let pattern = collection_pattern(&c.name);
+        let mut conn = self.conn_for(db).await?;
+        out.columns(KEY_COLUMNS.map(String::from).to_vec()).await?;
+
+        // SCAN may return a key twice; remembering a hash takes far less
+        // room than remembering the key.
+        let hasher = RandomState::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut cursor: u64 = 0;
+        loop {
+            let (next, mut keys): (u64, Vec<String>) = ::redis::cmd("SCAN")
+                .arg(cursor)
+                .arg("COUNT")
+                .arg(SCAN_BATCH)
+                .arg("MATCH")
+                .arg(&pattern)
+                .query_async(&mut conn)
+                .await
+                .context("SCAN failed")?;
+            keys.retain(|k| {
+                (c.name != ROOT_COLLECTION || key_group(k).is_none())
+                    && seen.insert(hasher.hash_one(k))
+            });
+            for record in self.describe_keys(db, &keys).await? {
+                out.row(record).await?;
+            }
+            cursor = next;
+            if cursor == 0 {
+                return Ok(());
+            }
+        }
     }
 
     /// Raw Redis command console. The text is tokenised shell-style into

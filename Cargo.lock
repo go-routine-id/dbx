@@ -1017,6 +1017,7 @@ dependencies = [
  "crossterm",
  "dirs",
  "flowmaid",
+ "futures-util",
  "mongodb",
  "ratatui",
  "rcgen",
@@ -1028,6 +1029,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tempfile",
  "testcontainers",
  "tiberius",
  "tokio",
@@ -3713,6 +3715,7 @@ version = "0.99.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c073c0bd3868defc46035bf95b2e70389cefc59c528b8674fe90594c9c2b3f6f"
 dependencies = [
+ "tempfile",
  "zip",
 ]
 

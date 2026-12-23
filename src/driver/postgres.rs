@@ -4,18 +4,37 @@
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef, AssertSqlSafe};
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, Value,
+    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage,
+    RowFilter, RowSink, Value,
 };
 use crate::config::ConnectionConfig;
 
 /// Safely escapes a PostgreSQL identifier by wrapping it in double quotes and escaping inner quotes.
 fn escape_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// ` WHERE …` for the filter, empty without one.
+///
+/// The value goes in as a literal: PostgreSQL then reads it as the column's
+/// own type, where a text parameter could not be compared with a number.
+fn where_clause(filter: Option<&RowFilter>) -> String {
+    match filter {
+        Some(f) if f.op.needs_value() => format!(
+            " WHERE {} {} {}",
+            escape_ident(&f.column),
+            f.op.label(),
+            crate::sql::render_text_sql(&f.value, "PostgreSQL")
+        ),
+        Some(f) => format!(" WHERE {} {}", escape_ident(&f.column), f.op.label()),
+        None => String::new(),
+    }
 }
 
 pub struct PostgresDriver {
@@ -476,27 +495,10 @@ impl Driver for PostgresDriver {
         let ns_esc = escape_ident(&c.namespace.0);
         let name_esc = escape_ident(&c.name);
 
-        // `$1` is used independently in the COUNT and SELECT statements below
-        // — each is its own prepared statement, so both start their own
-        // positional-parameter numbering at $1.
-        let (where_clause, bind_value): (String, Option<String>) = match &page.filter {
-            Some(f) => {
-                let col_esc = escape_ident(&f.column);
-                if f.op.needs_value() {
-                    (format!(" WHERE {} {} $1", col_esc, f.op.label()), Some(f.value.clone()))
-                } else {
-                    (format!(" WHERE {} {}", col_esc, f.op.label()), None)
-                }
-            }
-            None => (String::new(), None),
-        };
+        let where_clause = where_clause(page.filter.as_ref());
 
         let count_sql = format!("SELECT COUNT(*) FROM {}.{}{}", ns_esc, name_esc, where_clause);
-        let mut count_query = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql.as_str()));
-        if let Some(v) = &bind_value {
-            count_query = count_query.bind(v);
-        }
-        let total_records: Option<u64> = count_query
+        let total_records: Option<u64> = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql.as_str()))
             .fetch_one(&self.pool)
             .await
             .ok()
@@ -508,11 +510,7 @@ impl Driver for PostgresDriver {
         );
 
         let start = Instant::now();
-        let mut select_query = sqlx::query(AssertSqlSafe(query.as_str()));
-        if let Some(v) = &bind_value {
-            select_query = select_query.bind(v);
-        }
-        let rows = select_query
+        let rows = sqlx::raw_sql(AssertSqlSafe(query.as_str()))
             .fetch_all(&self.pool)
             .await
             .with_context(|| format!("failed to fetch records for {}", c))?;
@@ -542,6 +540,38 @@ impl Driver for PostgresDriver {
         })
     }
 
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let sql = format!(
+            "SELECT * FROM {}.{}{}",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name),
+            where_clause(filter)
+        );
+        // Closed afterwards: back in the pool, a connection stopped halfway
+        // would first read the rest of the table.
+        let mut conn = self.pool.acquire().await.context("failed to acquire connection from pool")?;
+        conn.close_on_drop();
+        let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *conn);
+        let mut has_columns = false;
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?
+        {
+            if !has_columns {
+                out.columns(row.columns().iter().map(|col| col.name().to_string()).collect()).await?;
+                has_columns = true;
+            }
+            out.row(convert_postgres_row(&row)?).await?;
+        }
+        Ok(())
+    }
+
     async fn execute(&self, ns: &Namespace, query: &str) -> Result<QueryResult> {
         // When an interactive transaction is open, run on its dedicated
         // connection; otherwise borrow a pooled connection for this call only.
@@ -564,7 +594,7 @@ impl Driver for PostgresDriver {
             || super::starts_with_keyword(trimmed, "with");
 
         if is_select {
-            let rows = sqlx::query(AssertSqlSafe(query))
+            let rows = sqlx::raw_sql(AssertSqlSafe(query))
                 .fetch_all(&mut *conn)
                 .await
                 .with_context(|| format!("query execution failed: {}", query))?;
@@ -638,45 +668,100 @@ impl Driver for PostgresDriver {
         self.tx_conn.lock().await.is_some()
     }
 
+    async fn generated_columns(&self, c: &CollectionRef) -> Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT a.attname::text FROM pg_attribute a \
+             JOIN pg_class t ON t.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = $1 AND t.relname = $2 AND NOT a.attisdropped \
+               AND to_jsonb(a)->>'attgenerated' <> ''",
+        )
+            .bind(&c.namespace.0)
+            .bind(&c.name)
+            .fetch_all(&self.pool)
+            .await
+            .with_context(|| format!("failed to read the generated columns of {}", c))
+    }
+
     async fn definition(&self, c: &CollectionRef) -> Result<String> {
-        let meta = self.collection_meta(c).await?;
-        let mut ddl = format!("CREATE TABLE {}.{} (\n", escape_ident(&c.namespace.0), escape_ident(&c.name));
+        // With an empty search_path the catalog functions spell out every
+        // schema, so the result doesn't depend on who runs it.
+        let mut tx = self.pool.begin().await.context("failed to read the DDL")?;
+        sqlx::query("SET LOCAL search_path = pg_catalog")
+            .execute(&mut *tx)
+            .await
+            .context("failed to read the DDL")?;
+        let table: Option<(i64,)> = sqlx::query_as(
+            "SELECT t.oid::int8 FROM pg_class t JOIN pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = $1 AND t.relname = $2",
+        )
+        .bind(&c.namespace.0)
+        .bind(&c.name)
+        .fetch_optional(&mut *tx)
+        .await
+        .with_context(|| format!("failed to read the DDL of {}", c))?;
+        let (oid,) = table.ok_or_else(|| anyhow!("no table named {}", c))?;
 
-        let mut lines = Vec::new();
-        for col in &meta.columns {
-            let mut line = format!("    {} {}", escape_ident(&col.name), col.data_type.to_uppercase());
-            if !col.is_nullable {
-                line.push_str(" NOT NULL");
-            }
-            if let Some(def) = &col.extra {
-                line.push_str(&format!(" DEFAULT {}", def));
-            }
-            lines.push(line);
-        }
+        // Identity and generated columns are looked up through JSON because
+        // those catalog fields don't exist before PostgreSQL 10 and 12.
+        let columns: Vec<(String,)> = sqlx::query_as(
+            "SELECT quote_ident(a.attname) || ' ' || format_type(a.atttypid, a.atttypmod) \
+                 || CASE WHEN a.attnotnull THEN ' NOT NULL' ELSE '' END \
+                 || CASE WHEN to_jsonb(a)->>'attidentity' = 'a' THEN ' GENERATED ALWAYS AS IDENTITY' \
+                         WHEN to_jsonb(a)->>'attidentity' = 'd' THEN ' GENERATED BY DEFAULT AS IDENTITY' \
+                         WHEN to_jsonb(a)->>'attgenerated' = 's' \
+                             THEN ' GENERATED ALWAYS AS (' || pg_get_expr(d.adbin, d.adrelid) || ') STORED' \
+                         WHEN d.adbin IS NOT NULL THEN ' DEFAULT ' || pg_get_expr(d.adbin, d.adrelid) \
+                         ELSE '' END \
+             FROM pg_attribute a \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped \
+             ORDER BY a.attnum",
+        )
+        .bind(oid)
+        .fetch_all(&mut *tx)
+        .await
+        .with_context(|| format!("failed to read the columns of {}", c))?;
 
-        let pks: Vec<String> = meta
-            .columns
-            .iter()
-            .filter(|col| col.is_primary_key)
-            .map(|col| escape_ident(&col.name))
+        // PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, EXCLUDE.
+        let constraints: Vec<(String,)> = sqlx::query_as(
+            "SELECT 'CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid) \
+             FROM pg_constraint \
+             WHERE conrelid = $1::int8::oid AND contype IN ('p', 'u', 'f', 'c', 'x') \
+             ORDER BY array_position(ARRAY['p', 'u', 'c', 'x', 'f'], contype::text), conname",
+        )
+        .bind(oid)
+        .fetch_all(&mut *tx)
+        .await
+        .with_context(|| format!("failed to read the constraints of {}", c))?;
+
+        // The indexes behind a constraint are created by it.
+        let indexes: Vec<(String,)> = sqlx::query_as(
+            "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i \
+             WHERE i.indrelid = $1::int8::oid \
+               AND NOT EXISTS (SELECT 1 FROM pg_constraint k \
+                               WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid) \
+             ORDER BY 1",
+        )
+        .bind(oid)
+        .fetch_all(&mut *tx)
+        .await
+        .with_context(|| format!("failed to read the indexes of {}", c))?;
+
+        let lines: Vec<String> = columns
+            .into_iter()
+            .chain(constraints)
+            .map(|(line,)| format!("    {line}"))
             .collect();
-        if !pks.is_empty() {
-            lines.push(format!("    PRIMARY KEY ({})", pks.join(", ")));
+        let mut ddl = format!(
+            "CREATE TABLE {}.{} (\n{}\n);",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name),
+            lines.join(",\n")
+        );
+        for (index,) in indexes {
+            ddl.push_str(&format!("\n{index};"));
         }
-
-        for fk in &meta.foreign_keys {
-            lines.push(format!(
-                "    CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {}.{} ({})",
-                escape_ident(&fk.name),
-                escape_ident(&fk.column),
-                escape_ident(&fk.ref_namespace.0),
-                escape_ident(&fk.ref_table),
-                escape_ident(&fk.ref_column)
-            ));
-        }
-
-        ddl.push_str(&lines.join(",\n"));
-        ddl.push_str("\n);");
         Ok(ddl)
     }
 
@@ -749,7 +834,11 @@ fn size_bytes_from_row(row: &PgRow, idx: usize) -> Option<u64> {
     None
 }
 
-/// Converts a dynamic sqlx PostgreSQL row into our generic `Record`
+/// Converts a dynamic sqlx PostgreSQL row into our generic `Record`.
+///
+/// Rows come from `raw_sql`, which has the server send every value as text.
+/// A type with no decoder below (arrays, enums, intervals, …) then shows as
+/// the server writes it, which is also how it can be inserted again.
 fn convert_postgres_row(row: &PgRow) -> Result<Record> {
     let mut values = Vec::with_capacity(row.len());
 
@@ -843,6 +932,10 @@ fn convert_postgres_row(row: &PgRow) -> Result<Record> {
                     Value::DateTime(ndt.to_string())
                 } else if let Ok(d) = row.try_get::<sqlx::types::chrono::NaiveDate, _>(i) {
                     Value::DateTime(d.to_string())
+                } else if let Ok(t) = row.try_get::<sqlx::types::chrono::NaiveTime, _>(i) {
+                    Value::DateTime(t.to_string())
+                } else if let Ok(t) = row.try_get::<sqlx::postgres::types::PgTimeTz, _>(i) {
+                    Value::DateTime(format!("{}{}", t.time, t.offset))
                 } else if let Ok(s) = row.try_get::<String, _>(i) {
                     Value::DateTime(s)
                 } else {
@@ -853,11 +946,18 @@ fn convert_postgres_row(row: &PgRow) -> Result<Record> {
                 if let Ok(s) = row.try_get::<String, _>(i) {
                     Value::String(s)
                 } else {
-                    Value::String(format!("<postgres:{}>", type_name))
+                    Value::Null
                 }
             }
         };
-        values.push(val);
+        // The value isn't NULL (checked above), so it must not look like it.
+        values.push(match val {
+            Value::Null => Value::String(match raw_val.as_str() {
+                Ok(text) => text.to_string(),
+                Err(_) => format!("<postgres:{type_name}>"),
+            }),
+            val => val,
+        });
     }
 
     Ok(Record { values })

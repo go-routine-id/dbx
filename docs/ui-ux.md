@@ -156,14 +156,15 @@ Global:
 | `alt+f` / `ctrl+s`             | Saved query collections / save current   |
 | `ctrl+t`                       | Search all objects                       |
 | `ctrl+r`                       | Reconnect after a dropped connection     |
-| `ctrl+e`                       | Export the active result                 |
+| `ctrl+e`                       | Export the whole table (with its filter) or the console result |
 | `?`                            | Help popup (scrolls; two columns if wide) |
 | `q`                            | Quit / back                              |
 
 `ctrl+n` / `ctrl+w` / `ctrl+d` from the original concept were reassigned:
 `ctrl+n` sets a cell to NULL, `ctrl+w` cycles the console watch interval, and
 `ctrl+d` deletes a saved query. Tab management uses the unmodified `c` / `w`
-because the console editor never needs those letters.
+outside text fields; the console editor types those letters, so `alt+w` closes
+the tab from there.
 
 Editor:
 
@@ -188,7 +189,7 @@ Result grid / data tab:
 | `←` `→`       | Move the column selection (scroll horizontally) |
 | `f` / `F`     | Follow a foreign key / find what references this row |
 | `e` / `i` / `x` | Edit cell / insert row / delete row     |
-| `ctrl+e`      | Export (CSV / JSON / SQL INSERT)         |
+| `ctrl+e` / `ctrl+x` | Export the whole table or result / cancel a running export |
 
 Explorer:
 

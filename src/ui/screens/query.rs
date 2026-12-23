@@ -15,6 +15,7 @@ use unicode_width::UnicodeWidthStr;
 use crate::console::dollar_quote_end;
 use crate::driver::QueryResult;
 use crate::theme::Theme;
+use crate::ui::widgets::text_input::TextInput;
 
 /// Smallest useful editor: borders plus a few lines of SQL.
 const MIN_EDITOR_H: u16 = 6;
@@ -141,7 +142,7 @@ pub struct QueryConsole {
     search_hits: Vec<(usize, usize)>,
     /// True while the query is being typed; the pane owns every key then.
     pub search_editing: bool,
-    pub search_buffer: String,
+    pub search_buffer: TextInput,
     /// Caret position in screen cells, recorded by `render_editor` (the only
     /// place that knows the block, gutter and scroll offsets). The suggestion
     /// box anchors to it rather than re-deriving the same arithmetic.
@@ -248,7 +249,7 @@ pub struct ConsolePopup {
     pub items: Vec<ConsolePopupItem>,
     pub selected: usize,
     /// Live search filter (empty = show everything).
-    pub filter: String,
+    pub filter: TextInput,
     pub mode: ConsolePopupMode,
 }
 
@@ -259,7 +260,7 @@ impl ConsolePopup {
             all_items: items.clone(),
             items,
             selected: 0,
-            filter: String::new(),
+            filter: TextInput::default(),
             mode,
         };
         popup.rebuild();
@@ -283,14 +284,11 @@ impl ConsolePopup {
         }
     }
 
-    pub fn push_filter(&mut self, ch: char) {
-        self.filter.push(ch);
-        self.rebuild();
-    }
-
-    pub fn pop_filter(&mut self) {
-        self.filter.pop();
-        self.rebuild();
+    /// Edit the search text and re-filter.
+    pub fn edit_filter(&mut self, key: crossterm::event::KeyEvent) {
+        if self.filter.edit_line(key) {
+            self.rebuild();
+        }
     }
 }
 
@@ -335,7 +333,7 @@ impl QueryConsole {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_editing: false,
-            search_buffer: String::new(),
+            search_buffer: TextInput::default(),
             caret_screen: None,
             autocomplete_hit: None,
             result_col_starts: Vec::new(),
@@ -1612,11 +1610,12 @@ fn render_console_popup(f: &mut Frame, area: Rect, popup: &ConsolePopup, theme: 
         .constraints([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)])
         .split(inner);
 
-    let search = Line::from(vec![
-        Span::styled("/ ", theme.dim()),
-        Span::styled(popup.filter.clone(), theme.base()),
-        Span::styled("█", theme.accent()),
-    ]);
+    let mut search = Line::from(vec![Span::styled("/ ", theme.dim())]);
+    search.spans.extend(
+        popup
+            .filter
+            .line_spans((inner.width as usize).saturating_sub(3), theme.base()),
+    );
     f.render_widget(Paragraph::new(search), chunks[0]);
 
     let max_rows = chunks[1].height as usize;
@@ -1795,7 +1794,8 @@ fn render_result(
             String::new()
         };
         let search = if console.search_editing {
-            format!(" [find: {}_]", console.search_buffer)
+            let (before, after) = console.search_buffer.split_at_caret();
+            format!(" [find: {before}▏{after}]")
         } else if console.search_query.is_empty() {
             String::new()
         } else {
