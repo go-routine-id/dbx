@@ -640,7 +640,7 @@ mod tests {
         let page = Page { offset: 0, limit: 50, filter: None };
         let rows = drv.records(t, page).await.unwrap().records;
         rows.iter()
-            .map(|r| r.values.iter().map(crate::sql::render_value_sql).collect::<Vec<_>>().join(","))
+            .map(|r| r.values.iter().map(|v| crate::sql::render_value_sql(v, "SQLite")).collect::<Vec<_>>().join(","))
             .collect()
     }
 

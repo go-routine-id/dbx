@@ -602,6 +602,10 @@ impl Driver for ClickHouseDriver {
         self.info.clone()
     }
 
+    fn console_dialect(&self) -> crate::driver::ConsoleDialect {
+        crate::driver::ConsoleDialect::BackslashSql
+    }
+
     fn capabilities(&self) -> Capabilities {
         // No ERD (ClickHouse has no foreign keys) and no EDIT_DATA (no
         // row-level UPDATE/DELETE; mutations are ALTER ... UPDATE batch ops

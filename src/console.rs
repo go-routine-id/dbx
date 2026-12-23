@@ -4,7 +4,7 @@
 //! the destructive guard need it as much as the editor does. Keeping it here
 //! means `sql.rs` and `driver/` never reach into `ui::`.
 //!
-//! Each driver declares a [`ConsoleDialect`]; only the SQL one uses `;`.
+//! Each driver declares a [`ConsoleDialect`]; only the SQL ones use `;`.
 
 use crate::driver::ConsoleDialect;
 
@@ -44,17 +44,19 @@ pub fn dollar_quote_end(s: &str, i: usize) -> Option<usize> {
 }
 
 /// Byte ranges of the `;`-separated statements in a query, ignoring `;`
-/// inside string literals (incl. backslash-escaped quotes), backtick
+/// inside string literals (incl. backslash-escaped quotes where the dialect
+/// has them, or in PostgreSQL's `E'…'`), backtick
 /// identifiers, `--` line comments (only when followed by whitespace, per
 /// the SQL standard / MySQL), `/* */` block comments, and PostgreSQL
 /// `$tag$` dollar-quoted bodies.
 ///
 /// Ranges rather than strings so a caller can ask which statement the caret
-/// is in; [`split_statements`] trims them into the text to execute.
-fn sql_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
+/// is in; [`split_statements_for`] trims them into the text to execute.
+fn sql_spans(sql: &str, backslash_escapes: bool) -> Vec<std::ops::Range<usize>> {
     let mut stmts: Vec<std::ops::Range<usize>> = Vec::new();
     let mut start = 0usize;
     let mut in_string: Option<char> = None;
+    let mut escapes = backslash_escapes;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
 
@@ -81,7 +83,7 @@ fn sql_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
         if let Some(q) = in_string {
             // Backslash escape keeps the next char from closing the string
             // (MySQL `\'`). Consume it so it isn't re-scanned.
-            if c == '\\' {
+            if c == '\\' && escapes {
                 match sql[i + 1..].chars().next() {
                     Some(nc) => i += 1 + nc.len_utf8(),
                     None => i += 1,
@@ -96,6 +98,14 @@ fn sql_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
         }
         if c == '\'' || c == '"' || c == '`' {
             in_string = Some(c);
+            let before = &bytes[..i];
+            escapes = backslash_escapes
+                || (c == '\''
+                    && matches!(before.last(), Some(b'e' | b'E'))
+                    && !before
+                        .iter()
+                        .nth_back(1)
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_'));
             i += 1;
             continue;
         }
@@ -139,7 +149,8 @@ fn sql_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
 /// server reads. Ranges may include surrounding whitespace and comments.
 pub fn statement_spans(dialect: ConsoleDialect, text: &str) -> Vec<std::ops::Range<usize>> {
     match dialect {
-        ConsoleDialect::Sql => sql_spans(text),
+        ConsoleDialect::Sql => sql_spans(text, false),
+        ConsoleDialect::BackslashSql => sql_spans(text, true),
         ConsoleDialect::RedisCommand => command_line_spans(text),
         ConsoleDialect::MongoJson => json_object_spans(text),
     }
@@ -158,11 +169,6 @@ pub fn split_statements_for(dialect: ConsoleDialect, text: &str) -> Vec<String> 
             (!s.is_empty() && !is_dropped(dialect, s)).then(|| s.to_string())
         })
         .collect()
-}
-
-/// `;`-separated SQL statements — the dialect every SQL driver uses.
-pub fn split_statements(sql: &str) -> Vec<String> {
-    split_statements_for(ConsoleDialect::Sql, sql)
 }
 
 /// Text that is a comment for its dialect rather than a statement.
@@ -190,7 +196,7 @@ pub fn statement_at(
         .filter_map(|r| trimmed_range(text, r))
         .filter(|r| {
             let s = &text[r.clone()];
-            !is_dropped(dialect, s) && !(dialect == ConsoleDialect::Sql && is_comment_only(s))
+            !is_dropped(dialect, s) && !(dialect.is_sql() && is_comment_only(s))
         })
         .collect();
 
@@ -413,6 +419,10 @@ fn strip_comments(sql: &str) -> String {
 mod tests {
     use super::*;
 
+    fn split_statements(sql: &str) -> Vec<String> {
+        split_statements_for(ConsoleDialect::Sql, sql)
+    }
+
     #[test]
     fn test_split_statements_basic() {
         assert_eq!(
@@ -435,9 +445,20 @@ mod tests {
     #[test]
     fn test_split_statements_escaped_quotes() {
         // MySQL `\'` — the escaped quote must not close the string.
-        let stmts = split_statements(r"SELECT 'it\'s'; SELECT 2");
+        let mysql = ConsoleDialect::BackslashSql;
+        let stmts = split_statements_for(mysql, r"SELECT 'it\'s'; SELECT 2");
         assert_eq!(stmts.len(), 2);
         assert_eq!(stmts[0], r"SELECT 'it\'s'");
+        // …and PostgreSQL's `E'…'` works that way too.
+        assert_eq!(split_statements(r"SELECT E'it\'s'; SELECT 2").len(), 2);
+    }
+
+    #[test]
+    fn test_split_statements_backslash_is_plain_text_in_standard_sql() {
+        // Everything up to `p;q` used to be cut off as its own statement.
+        let one = r"DELETE FROM t WHERE a = 'x\' AND b = 'p;q'";
+        assert_eq!(split_statements(one), [one]);
+        assert_eq!(split_statements(r"SELECT 'C:\'; DROP TABLE t").len(), 2);
     }
 
     #[test]

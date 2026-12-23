@@ -265,16 +265,14 @@ pub enum InsertField {
 
 impl InsertField {
     /// The value as SQL, or `None` when the column is skipped.
-    pub fn sql_literal(&self) -> Option<String> {
+    pub fn sql_literal(&self, driver_name: &str) -> Option<String> {
         match self {
             InsertField::Skip => None,
             InsertField::Null => Some("NULL".to_string()),
             // Bare keyword, as in the cell editor: SQLite would store the
             // quoted form as text.
             InsertField::Bool(b) => Some(b.to_string()),
-            InsertField::Text(t) => {
-                Some(format!("'{}'", crate::sql::escape_string_literal(&t.text())))
-            }
+            InsertField::Text(t) => Some(crate::sql::render_text_sql(t, driver_name)),
         }
     }
 }
@@ -4031,7 +4029,7 @@ mod tests {
     }
 
     fn literals(form: &InsertRowModalState) -> Vec<Option<String>> {
-        form.fields.iter().map(InsertField::sql_literal).collect()
+        form.fields.iter().map(|f| f.sql_literal("SQLite")).collect()
     }
 
     #[test]

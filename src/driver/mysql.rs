@@ -118,6 +118,10 @@ impl Driver for MySqlDriver {
         self.info.clone()
     }
 
+    fn console_dialect(&self) -> crate::driver::ConsoleDialect {
+        crate::driver::ConsoleDialect::BackslashSql
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities::BROWSE
             | Capabilities::QUERY_TEXT

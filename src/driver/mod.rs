@@ -271,10 +271,19 @@ impl Default for Page {
 pub enum ConsoleDialect {
     /// `;`-separated statements (string/comment aware).
     Sql,
+    /// SQL where `\` escapes the next character inside a string: MySQL and
+    /// ClickHouse. Elsewhere `'C:\'` is a complete string.
+    BackslashSql,
     /// One command per line, shell-quoted (`SET k "a;b"`).
     RedisCommand,
     /// One JSON object per command, whitespace-separated.
     MongoJson,
+}
+
+impl ConsoleDialect {
+    pub fn is_sql(self) -> bool {
+        matches!(self, ConsoleDialect::Sql | ConsoleDialect::BackslashSql)
+    }
 }
 
 /// Asynchronous, dyn-safe database driver trait.

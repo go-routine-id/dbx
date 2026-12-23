@@ -116,7 +116,7 @@ pub fn single_row_suffix(driver_name: &str) -> &'static str {
 /// Doubles single quotes (the standard SQL escape). `None` (skip) is
 /// handled by callers before reaching here. The empty string becomes
 /// `''` which is a valid empty literal on every backend.
-pub fn escape_string_literal(s: &str) -> String {
+fn escape_string_literal(s: &str) -> String {
     s.replace('\'', "''")
 }
 
@@ -140,10 +140,10 @@ pub fn render_text_sql(text: &str, driver_name: &str) -> String {
 /// This matches what every DB GUI does — it's the only way to stay
 /// driver-agnostic without dragging in type-aware formatting for INT,
 /// BOOL, TIMESTAMP, NUMERIC, etc. that differs subtly per dialect.
-pub fn render_value_sql(val: &crate::driver::Value) -> String {
+pub fn render_value_sql(val: &crate::driver::Value, driver_name: &str) -> String {
     match val {
         crate::driver::Value::Null => "NULL".to_string(),
-        other => format!("'{}'", escape_string_literal(&other.display_str())),
+        other => render_text_sql(&other.display_str(), driver_name),
     }
 }
 
@@ -151,11 +151,11 @@ pub fn render_value_sql(val: &crate::driver::Value) -> String {
 /// translated to the bare `NULL` keyword; everything else is quoted. Empty
 /// string is intentionally rendered as `''` (a valid empty literal) so
 /// the user can blank out a non-nullable text column when desired.
-pub fn render_buffer_sql(buf: &str) -> String {
+pub fn render_buffer_sql(buf: &str, driver_name: &str) -> String {
     if buf == NULL_SENTINEL {
         "NULL".to_string()
     } else {
-        format!("'{}'", escape_string_literal(buf))
+        render_text_sql(buf, driver_name)
     }
 }
 
@@ -183,7 +183,7 @@ pub fn build_where_for_row(
                 if matches!(val, crate::driver::Value::Null) {
                     where_clauses.push(format!("{q_col} IS NULL"));
                 } else {
-                    where_clauses.push(format!("{q_col} = {}", render_value_sql(val)));
+                    where_clauses.push(format!("{q_col} = {}", render_value_sql(val, driver_name)));
                 }
             }
         }
@@ -199,7 +199,7 @@ pub fn build_where_for_row(
                 if matches!(val, crate::driver::Value::Null) {
                     where_clauses.push(format!("{q_col} IS NULL"));
                 } else {
-                    where_clauses.push(format!("{q_col} = {}", render_value_sql(val)));
+                    where_clauses.push(format!("{q_col} = {}", render_value_sql(val, driver_name)));
                 }
             }
         }
@@ -272,7 +272,7 @@ pub fn build_insert_row_sql(
     let value_list = row
         .values
         .iter()
-        .map(render_value_sql)
+        .map(|v| render_value_sql(v, driver_name))
         .collect::<Vec<_>>()
         .join(", ");
     format!("INSERT INTO {q_tbl} ({col_list}) VALUES ({value_list});")
@@ -560,35 +560,27 @@ pub fn build_create_database_sql(name: &str, driver_name: &str) -> Option<String
     ))
 }
 
-/// Roadmap M2.10: detect statements that can destroy data before the query
-/// console runs them, so the user gets an explicit confirm dialog.
-///
-/// This is a deliberate heuristic (keyword/prefix scan), NOT a full SQL
-/// parser. False positives are preferred over false negatives — an extra
-/// confirm on a benign query is a small annoyance; a DROP that executes
-/// without confirmation is a data-loss incident.
-pub fn is_destructive_statement(query: &str) -> bool {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    // Use the SAME splitter the executor uses (`split_statements`), so a
-    // DROP hidden behind a `-- comment; more` can't slip past the guard
-    // while the executor still runs it.
-    crate::console::split_statements(query)
-        .iter()
-        .any(|s| is_destructive_stmt(strip_leading_comments(s)))
-}
-
 /// The destructive guard for a console, in the dialect its driver speaks.
 ///
 /// Redis has no SQL keywords: `FLUSHALL` / `FLUSHDB` wipe a whole keyspace
 /// in one word, and ran straight through the SQL-shaped guard. MongoDB's
 /// console is read-only (find/aggregate), so nothing there can destroy data.
+///
+/// This is a deliberate heuristic (keyword/prefix scan), NOT a full SQL
+/// parser. False positives are preferred over false negatives — an extra
+/// confirm on a benign query is a small annoyance; a DROP that executes
+/// without confirmation is a data-loss incident.
 pub fn is_destructive_for(dialect: crate::driver::ConsoleDialect, query: &str) -> bool {
     use crate::driver::ConsoleDialect;
     match dialect {
-        ConsoleDialect::Sql => is_destructive_statement(query),
+        // The SAME splitter the executor uses, so a DROP hidden behind a
+        // `-- comment; more` can't slip past the guard while the executor
+        // still runs it.
+        ConsoleDialect::Sql | ConsoleDialect::BackslashSql => {
+            crate::console::split_statements_for(dialect, query)
+                .iter()
+                .any(|s| is_destructive_stmt(strip_leading_comments(s)))
+        }
         ConsoleDialect::RedisCommand => {
             crate::console::split_statements_for(dialect, query)
                 .iter()
@@ -821,6 +813,15 @@ mod tests {
     fn test_render_text_sql_escapes_backslashes_where_they_are_special() {
         assert_eq!(render_text_sql(r"C:\new's", "MySQL"), r"'C:\\new''s'");
         assert_eq!(render_text_sql(r"C:\new", "PostgreSQL"), r"'C:\new'");
+
+        // Same for an edited cell and for the row a WHERE looks up.
+        assert_eq!(render_buffer_sql(r"a\b", "MySQL"), r"'a\\b'");
+        let row = crate::driver::Record {
+            values: vec![crate::driver::Value::String(r"a\".to_string())],
+        };
+        let find = |driver| build_where_for_row(&["k".to_string()], &row, &[], driver).unwrap();
+        assert_eq!(find("MySQL"), r"`k` = 'a\\'");
+        assert_eq!(find("PostgreSQL"), r#""k" = 'a\'"#);
     }
 
     #[test]
@@ -832,10 +833,10 @@ mod tests {
 
     #[test]
     fn test_render_buffer_sql_sentinel_and_quotes() {
-        assert_eq!(render_buffer_sql(NULL_SENTINEL), "NULL");
-        assert_eq!(render_buffer_sql("hello"), "'hello'");
-        assert_eq!(render_buffer_sql(""), "''");
-        assert_eq!(render_buffer_sql("O'Brien"), "'O''Brien'");
+        assert_eq!(render_buffer_sql(NULL_SENTINEL, "PostgreSQL"), "NULL");
+        assert_eq!(render_buffer_sql("hello", "PostgreSQL"), "'hello'");
+        assert_eq!(render_buffer_sql("", "PostgreSQL"), "''");
+        assert_eq!(render_buffer_sql("O'Brien", "PostgreSQL"), "'O''Brien'");
     }
 
     #[test]
@@ -1095,8 +1096,14 @@ mod tests {
         assert_eq!(build_create_database_sql("  ", "mysql"), None);
     }
 
+    fn is_destructive_statement(query: &str) -> bool {
+        is_destructive_for(crate::driver::ConsoleDialect::Sql, query)
+    }
+
     #[test]
     fn test_is_destructive_statement() {
+        // A path ending in `\` doesn't hide what follows it.
+        assert!(is_destructive_statement(r"SELECT 'C:\'; DROP TABLE users"));
         // DROP / TRUNCATE always trip the guard.
         assert!(is_destructive_statement("DROP TABLE users;"));
         assert!(is_destructive_statement("drop database app;"));

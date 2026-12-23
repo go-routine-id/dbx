@@ -1798,7 +1798,7 @@ impl App {
                         let sql_console = self
                             .active_driver
                             .as_ref()
-                            .map(|d| d.console_dialect() == crate::driver::ConsoleDialect::Sql)
+                            .map(|d| d.console_dialect().is_sql())
                             .unwrap_or(true);
                         // Snapshot for console autocomplete (borrowed before
                         // `active_tab_mut` takes &mut on `exp`). Built only
@@ -3889,7 +3889,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                             let assignment = if edit.is_boolean && new_val_str != NULL_SENTINEL {
                                 new_val_str.clone()
                             } else {
-                                render_buffer_sql(&new_val_str)
+                                render_buffer_sql(&new_val_str, &driver_name)
                             };
 
                             // MySQL needs `LIMIT 1` on single-row UPDATE when the WHERE
@@ -3926,15 +3926,15 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                             // Snapshot the modal state into a plain Vec so
                             // the borrow on `exp.insert_row_modal` ends
                             // before we touch `drv` and `exp.active_tab_mut`.
+                            let driver_name = drv.info().name.clone();
                             let fields: Vec<(String, Option<String>)> = m
                                 .column_meta
                                 .iter()
                                 .zip(&m.fields)
-                                .map(|(col, field)| (col.name.clone(), field.sql_literal()))
+                                .map(|(col, field)| (col.name.clone(), field.sql_literal(&driver_name)))
                                 .collect();
                             let cref = m.collection.clone();
 
-                            let driver_name = drv.info().name.clone();
                             match build_insert_sql(&cref, &fields, &driver_name) {
                                 Some(sql) => {
                                     app.toasts.push(
@@ -5463,7 +5463,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         let q_ns = quote_ident(&fk.ref_namespace.0, &driver_name);
                                         let q_tbl = quote_ident(&fk.ref_table, &driver_name);
                                         let q_col = quote_ident(&fk.ref_column, &driver_name);
-                                        let literal = render_value_sql(value);
+                                        let literal = render_value_sql(value, &drv.info().name);
                                         Some((
                                             format!("{}.{}", fk.ref_table, fk.ref_column),
                                             format!(
@@ -5520,7 +5520,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                             Some((
                                                 t.collection.clone(),
                                                 col,
-                                                render_value_sql(value),
+                                                render_value_sql(value, &drv.info().name),
                                             ))
                                         })();
                                     let Some((cref, col, literal)) = here else {
