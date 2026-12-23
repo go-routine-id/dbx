@@ -2526,7 +2526,7 @@ fn render_import_csv_modal(f: &mut Frame, area: Rect, modal: &ImportCsvModalStat
         let mut lines = Vec::new();
         for row in modal.rows.iter().skip(1).take(5) {
             lines.push(Line::from(Span::styled(
-                row.join(" | "),
+                row.join(" | ").replace('\n', "⏎"),
                 theme.base(),
             )));
         }

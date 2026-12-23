@@ -344,8 +344,11 @@ pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
             ',' => row.push(std::mem::take(&mut field)),
             '\n' => {
                 row.push(std::mem::take(&mut field));
-                if row.iter().any(|f| !f.is_empty()) {
-                    rows.push(std::mem::take(&mut row));
+                // Taken even when blank, or its empty field would shift the
+                // next row by one column.
+                let done = std::mem::take(&mut row);
+                if done.iter().any(|f| !f.is_empty()) {
+                    rows.push(done);
                 }
             }
             '\r' => {} // CRLF: drop the CR
@@ -365,6 +368,12 @@ pub fn parse_csv(content: &str) -> Vec<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_csv_blank_line_does_not_shift_the_next_row() {
+        let rows = parse_csv("a,b\n1,2\n\n3,4\n");
+        assert_eq!(rows, [["a", "b"], ["1", "2"], ["3", "4"]]);
+    }
 
     #[test]
     fn test_parse_csv_basic() {

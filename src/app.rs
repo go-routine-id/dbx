@@ -4488,7 +4488,14 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 match drv_clone.execute(&cref.namespace, &sql).await {
                                     Ok(_) => inserted += 1,
                                     Err(e) => {
-                                        fail = Some(format!("{e:#}"));
+                                        // Just the cause: the full chain starts
+                                        // with the statement and gets cut off
+                                        // before the reason.
+                                        fail = Some(format!(
+                                            "row {}: {}",
+                                            inserted + 2,
+                                            e.root_cause()
+                                        ));
                                         break;
                                     }
                                 }
