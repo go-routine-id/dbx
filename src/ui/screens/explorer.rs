@@ -28,7 +28,7 @@ pub enum FocusedPane {
 #[derive(Clone, Debug)]
 pub struct ExportModalState {
     pub format: ExportFormat,
-    pub target_path: String,
+    pub target_path: TextInput,
     pub active_field: usize, // 0: Format selector, 1: Path input
     pub default_table_name: String,
     /// Source table when exporting from a table tab — a SQL dump uses it to
@@ -427,7 +427,7 @@ impl InsertRowModalState {
 /// parses the file; a second Enter (once `parsed`) inserts the rows.
 #[derive(Clone, Debug)]
 pub struct ImportCsvModalState {
-    pub path: String,
+    pub path: TextInput,
     pub rows: Vec<Vec<String>>,
     pub parsed: bool,
 }
@@ -472,14 +472,14 @@ pub struct CreateObjectModalState {
     /// Schema context for the new object (empty for CREATE SCHEMA).
     pub namespace: Namespace,
     pub kind: CreateKind,
-    pub name: String,
+    pub name: TextInput,
 }
 
 /// State for the create-database modal (`N` on a database node in the tree).
 /// Just a name field plus a live SQL preview; Enter executes directly.
 #[derive(Clone, Debug)]
 pub struct CreateDatabaseModalState {
-    pub name: String,
+    pub name: TextInput,
     /// `DriverInfo::name` captured at open time — drives identifier quoting
     /// in the preview and the executed statement.
     pub driver_name: String,
@@ -496,15 +496,15 @@ impl CreateDatabaseModalState {
 /// One editable column row in the create-table form.
 #[derive(Clone, Debug)]
 pub struct CreateTableColumn {
-    pub name: String,
+    pub name: TextInput,
     /// Index into `crate::sql::type_choices_for(driver_name)`.
     pub type_idx: usize,
     /// Length buffer — only rendered for sized types (VARCHAR, nvarchar, ...).
-    pub len: String,
+    pub len: TextInput,
     pub nullable: bool,
     pub primary_key: bool,
     /// Raw DEFAULT expression; empty means no DEFAULT clause.
-    pub default: String,
+    pub default: TextInput,
 }
 
 /// State for the create-table form modal. A flat grid of cells: row 0 is the
@@ -517,7 +517,7 @@ pub struct CreateTableModalState {
     /// `DriverInfo::name` captured at open time — drives the type list and
     /// identifier quoting.
     pub driver_name: String,
-    pub table_name: String,
+    pub table_name: TextInput,
     pub columns: Vec<CreateTableColumn>,
     /// 0 = table name field; 1..=columns.len() = that column row.
     pub focus_row: usize,
@@ -531,14 +531,14 @@ impl CreateTableModalState {
         Self {
             namespace,
             driver_name,
-            table_name,
+            table_name: table_name.into(),
             columns: vec![CreateTableColumn {
-                name: String::new(),
+                name: TextInput::default(),
                 type_idx: 0,
-                len: "255".to_string(),
+                len: TextInput::new("255"),
                 nullable: true,
                 primary_key: false,
-                default: String::new(),
+                default: TextInput::default(),
             }],
             focus_row: 0,
             focus_col: 0,
@@ -641,12 +641,12 @@ impl CreateTableModalState {
         self.columns.insert(
             at,
             CreateTableColumn {
-                name: String::new(),
+                name: TextInput::default(),
                 type_idx: 0,
-                len: "255".to_string(),
+                len: TextInput::new("255"),
                 nullable: true,
                 primary_key: false,
-                default: String::new(),
+                default: TextInput::default(),
             },
         );
         self.focus_row = at + 1;
@@ -695,7 +695,7 @@ impl CreateTableModalState {
 
     /// The text buffer of the focused cell, if it is a free-text cell
     /// (table name, column name, length, default).
-    pub fn focused_buffer_mut(&mut self) -> Option<&mut String> {
+    pub fn focused_buffer_mut(&mut self) -> Option<&mut TextInput> {
         if self.focus_row == 0 {
             return Some(&mut self.table_name);
         }
@@ -716,11 +716,11 @@ impl CreateTableModalState {
             .columns
             .iter()
             .map(|c| crate::sql::NewColumn {
-                name: c.name.clone(),
+                name: c.name.text(),
                 type_sql: crate::sql::render_type_sql(&types[c.type_idx], &c.len),
                 nullable: c.nullable,
                 primary_key: c.primary_key,
-                default: c.default.clone(),
+                default: c.default.text(),
             })
             .collect();
         crate::sql::build_create_table_sql(
@@ -736,11 +736,11 @@ impl CreateTableModalState {
 #[derive(Clone, Debug)]
 pub enum SchemaInput {
     /// Adding a column: stage 0 = typing the name, stage 1 = the type.
-    AddColumn { name: String, ty: String, stage: usize },
+    AddColumn { name: TextInput, ty: TextInput, stage: usize },
     /// Renaming the table — typing the new name.
-    RenameTable { value: String },
+    RenameTable { value: TextInput },
     /// Changing a column's type — typing the new type.
-    ChangeType { column: String, value: String },
+    ChangeType { column: String, value: TextInput },
 }
 
 /// State for the schema-edit modal (`e` on a table in the tree). Builds an
@@ -773,9 +773,24 @@ pub enum SearchKind {
 /// the visible list is filtered by `query` client-side.
 #[derive(Clone, Debug)]
 pub struct ObjectSearchState {
-    pub query: String,
+    pub query: TextInput,
     pub results: Vec<(CollectionRef, SearchKind)>,
     pub selected: usize,
+}
+
+impl ObjectSearchState {
+    /// Objects matching the query, case-insensitively, on `schema.name`.
+    pub fn matches(&self) -> Vec<&(CollectionRef, SearchKind)> {
+        let query = self.query.to_lowercase();
+        self.results
+            .iter()
+            .filter(|(r, _)| {
+                format!("{}.{}", r.namespace.0, r.name)
+                    .to_lowercase()
+                    .contains(&query)
+            })
+            .collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -891,7 +906,7 @@ pub struct DataTab {
     pub search_query: String,
     /// `true` while the user is typing a search term in the footer.
     pub search_editing: bool,
-    pub search_buffer: String,
+    pub search_buffer: TextInput,
 }
 
 /// Rendered width of a grid column when the user hasn't resized it.
@@ -947,6 +962,24 @@ fn fitting_columns(widths: &[u16], offset: usize, inner_w: u16) -> usize {
         n += 1;
     }
     n.max(1)
+}
+
+impl DataTab {
+    /// Show `page`. Some drivers learn the column names from the rows, so a
+    /// page without rows arrives without columns; the headers (and the filter
+    /// form, which lists them) must not vanish with it. The selection stays
+    /// inside the new page.
+    pub fn set_page(&mut self, mut page: RecordPage) {
+        if page.columns.is_empty() {
+            page.columns = if self.page.columns.is_empty() {
+                self.column_meta.iter().map(|c| c.name.clone()).collect()
+            } else {
+                std::mem::take(&mut self.page.columns)
+            };
+        }
+        self.selected_row = self.selected_row.min(page.records.len().saturating_sub(1));
+        self.page = page;
+    }
 }
 
 /// Rows of `tab` as they are actually displayed: the client-side sort
@@ -1039,7 +1072,7 @@ pub struct FilterModalState {
     pub field: FilterModalField,
     pub column_idx: usize,
     pub op_idx: usize,
-    pub value: String,
+    pub value: TextInput,
 }
 
 /// Build filter-modal state for `tab`, seeded from the driver's supported
@@ -1069,7 +1102,7 @@ pub fn build_filter_modal(operators: &'static [FilterOp], tab: &DataTab) -> Opti
         field: FilterModalField::Column,
         column_idx,
         op_idx,
-        value,
+        value: value.into(),
     })
 }
 
@@ -1344,6 +1377,21 @@ impl ExplorerState {
             || self.create_object_modal.is_some()
             || self.create_db_modal.is_some()
             || self.create_table_modal.is_some()
+    }
+
+    /// A text field is waiting for input outside the console editor, so pasted
+    /// text has somewhere to go. Anywhere else its letters would be taken for
+    /// shortcuts.
+    pub fn text_field_active(&self) -> bool {
+        if let Some(schema) = &self.schema_edit_modal {
+            return schema.input.is_some();
+        }
+        self.modal_owns_keys()
+            || match self.active_tab() {
+                Some(WorkspaceTab::Table(t)) => t.search_editing || t.filter_modal.is_some(),
+                Some(WorkspaceTab::Console(c)) => c.search_editing || c.popup.is_some(),
+                _ => false,
+            }
     }
 
     pub fn active_tab(&self) -> Option<&WorkspaceTab> {
@@ -2038,13 +2086,17 @@ fn render_create_object_modal(
         chunks[0],
     );
 
-    let name_line = Line::from(vec![
+    let mut name_line = Line::from(vec![
         Span::styled(
             format!("name> "),
             theme.accent().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{}█", modal.name), theme.base()),
     ]);
+    name_line.spans.extend(
+        modal
+            .name
+            .line_spans((inner.width as usize).saturating_sub(8), theme.base()),
+    );
     f.render_widget(Paragraph::new(name_line), chunks[1]);
 
     let hint = Line::from(Span::styled(
@@ -2091,13 +2143,17 @@ fn render_create_database_modal(
         ])
         .split(inner);
 
-    let name_line = Line::from(vec![
+    let mut name_line = Line::from(vec![
         Span::styled(
             "name> ",
             theme.accent().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{}█", modal.name), theme.base()),
     ]);
+    name_line.spans.extend(
+        modal
+            .name
+            .line_spans((inner.width as usize).saturating_sub(8), theme.base()),
+    );
     f.render_widget(Paragraph::new(name_line), chunks[0]);
 
     let preview = modal
@@ -2133,10 +2189,11 @@ fn render_create_table_modal(
     theme: &Theme,
 ) {
     let width = 84.min(area.width.saturating_sub(4));
-    // name + header + up to 12 column rows + preview (4) + 2 hint lines.
+    // name + header + up to 12 column rows + preview (4) + 2 hint lines,
+    // inside a border and a one-cell margin.
     let visible_cols: usize = modal.columns.len().min(12);
     let body_height: u16 = 1 + 1 + visible_cols as u16 + 4 + 2;
-    let height = (body_height + 2).min(area.height.saturating_sub(2));
+    let height = (body_height + 4).min(area.height.saturating_sub(2));
     let popup_area = Rect {
         x: area.x + (area.width.saturating_sub(width)) / 2,
         y: area.y + (area.height.saturating_sub(height)) / 2,
@@ -2177,10 +2234,15 @@ fn render_create_table_modal(
             "table> ",
             theme.accent().add_modifier(Modifier::BOLD),
         ),
-        Span::styled(modal.table_name.clone(), name_style),
     ];
     if modal.focus_row == 0 {
-        name_spans.push(Span::styled("█", theme.accent()));
+        name_spans.extend(
+            modal
+                .table_name
+                .line_spans((inner.width as usize).saturating_sub(9), name_style),
+        );
+    } else {
+        name_spans.push(Span::styled(modal.table_name.text(), name_style));
     }
     f.render_widget(Paragraph::new(Line::from(name_spans)), chunks[0]);
 
@@ -2215,34 +2277,48 @@ fn render_create_table_modal(
             }
         };
         let marker = if on_row { "▶" } else { " " };
-        let name_txt = if on_row && modal.focus_col == 0 {
-            format!("{:<18}", format!("{}█", col.name))
-        } else {
-            format!("{:<18}", col.name)
+        // A text cell under edit: the caret instead of the plain value,
+        // padded to the column's width.
+        let editing = |prefix: String, input: &TextInput, suffix: &str, width: usize| {
+            let style = theme.accent().add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            let room = width.saturating_sub(prefix.chars().count() + suffix.len() + 1);
+            let mut spans = vec![Span::styled(prefix, style)];
+            spans.extend(input.line_spans(room, style));
+            spans.push(Span::styled(suffix.to_string(), style));
+            let used: usize = spans.iter().map(Span::width).sum();
+            spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+            spans
         };
+        let mut spans = vec![Span::styled(format!("{marker} "), theme.accent())];
+
+        if on_row && modal.focus_col == 0 {
+            spans.extend(editing(String::new(), &col.name, "", 18));
+        } else {
+            spans.push(cell(0, format!("{:<18}", col.name.text()), theme.accent()));
+        }
+
         let type_sql = crate::sql::render_type_sql(&types[col.type_idx], &col.len);
-        let type_txt = if on_row && modal.focus_col == 1 {
-            format!("{:<20}", format!("‹{type_sql}›"))
-        } else if on_row && modal.focus_col == 2 {
-            format!("{:<20}", format!("{}({}█)", types[col.type_idx].label, col.len))
+        if on_row && modal.focus_col == 2 {
+            let prefix = format!("{}(", types[col.type_idx].label);
+            spans.extend(editing(prefix, &col.len, ")", 20));
+        } else if on_row && modal.focus_col == 1 {
+            spans.push(cell(1, format!("{:<20}", format!("‹{type_sql}›")), theme.accent()));
         } else {
-            format!("{:<20}", type_sql)
-        };
+            spans.push(cell(1, format!("{type_sql:<20}"), theme.accent()));
+        }
+
         let nullable_txt = format!("{:<11}", if col.nullable { "[x] null" } else { "[ ] not null" });
         let pk_txt = format!("{:<8}", if col.primary_key { "[x] pk" } else { "[ ] pk" });
-        let default_txt = if on_row && modal.focus_col == 5 {
-            format!("{}█", col.default)
+        spans.push(cell(3, nullable_txt, theme.warning()));
+        spans.push(cell(4, pk_txt, theme.warning()));
+
+        if on_row && modal.focus_col == 5 {
+            let width = (chunks[2].width as usize).saturating_sub(59);
+            spans.extend(editing(String::new(), &col.default, "", width));
         } else {
-            col.default.clone()
-        };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{marker} "), theme.accent()),
-            cell(0, name_txt, theme.accent()),
-            cell(1, type_txt, theme.accent()),
-            cell(3, nullable_txt, theme.warning()),
-            cell(4, pk_txt, theme.warning()),
-            cell(5, default_txt, theme.accent()),
-        ]));
+            spans.push(cell(5, col.default.text(), theme.accent()));
+        }
+        lines.push(Line::from(spans));
     }
     f.render_widget(Paragraph::new(lines), chunks[2]);
 
@@ -2374,31 +2450,30 @@ fn render_schema_edit_modal(
     f.render_widget(Paragraph::new(lines), chunks[0]);
 
     let hint = if let Some(input) = &modal.input {
-        match input {
-            SchemaInput::AddColumn { name, ty, stage } => {
-                if *stage == 0 {
-                    format!("add column name> {name}█")
-                } else {
-                    format!("add column {name} type> {ty}█")
-                }
-            }
-            SchemaInput::RenameTable { value } => format!("rename table to> {value}█"),
+        let (prompt, value) = match input {
+            SchemaInput::AddColumn { name, stage: 0, .. } => ("add column name> ".to_string(), name),
+            SchemaInput::AddColumn { name, ty, .. } => (format!("add column {name} type> "), ty),
+            SchemaInput::RenameTable { value } => ("rename table to> ".to_string(), value),
             SchemaInput::ChangeType { column, value } => {
-                format!("change type of {column} to> {value}█")
+                (format!("change type of {column} to> "), value)
             }
-        }
+        };
+        let room = (chunks[1].width as usize).saturating_sub(prompt.chars().count());
+        let mut spans = vec![Span::styled(prompt, theme.dim())];
+        spans.extend(value.line_spans(room.max(1), theme.base()));
+        Line::from(spans)
     } else {
         let rename = modal
             .rename_table
             .as_ref()
             .map(|n| format!(" · rename→{n}"))
             .unwrap_or_default();
-        format!(" ↑/↓ nav · d drop · a add · c type · r rename{rename} · Enter apply · Esc close")
+        Line::from(Span::styled(
+            format!(" ↑/↓ nav · d drop · a add · c type · r rename{rename} · Enter apply · Esc close"),
+            theme.dim(),
+        ))
     };
-    f.render_widget(
-        Paragraph::new(Span::styled(hint, theme.dim())).alignment(Alignment::Center),
-        chunks[1],
-    );
+    f.render_widget(Paragraph::new(hint).alignment(Alignment::Center), chunks[1]);
 }
 
 /// Centered overlay for CSV import: path input + preview of parsed rows.
@@ -2433,10 +2508,14 @@ fn render_import_csv_modal(f: &mut Frame, area: Rect, modal: &ImportCsvModalStat
         ])
         .split(inner);
 
-    let path_line = Line::from(vec![
+    let mut path_line = Line::from(vec![
         Span::styled("file> ", theme.accent().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{}█", modal.path), theme.base()),
     ]);
+    path_line.spans.extend(
+        modal
+            .path
+            .line_spans((inner.width as usize).saturating_sub(8), theme.base()),
+    );
     f.render_widget(Paragraph::new(path_line), chunks[0]);
 
     if modal.parsed {
@@ -2498,19 +2577,17 @@ fn render_object_search(f: &mut Frame, area: Rect, state: &ObjectSearchState, th
         ])
         .split(inner);
 
-    let input_line = Line::from(vec![
+    let mut input_line = Line::from(vec![
         Span::styled("> ", theme.accent().add_modifier(Modifier::BOLD)),
-        Span::styled(format!("{}█", state.query), theme.base()),
     ]);
+    input_line.spans.extend(
+        state
+            .query
+            .line_spans((inner.width as usize).saturating_sub(4), theme.base()),
+    );
     f.render_widget(Paragraph::new(input_line), chunks[0]);
 
-    let filtered: Vec<&(CollectionRef, SearchKind)> = state
-        .results
-        .iter()
-        .filter(|(r, _)| {
-            r.name.contains(&state.query) || r.namespace.0.contains(&state.query)
-        })
-        .collect();
+    let filtered = state.matches();
 
     let match_line = Line::from(Span::styled(
         format!("{} match(es) | ↑/↓ navigate · Enter open · Esc cancel", filtered.len()),
@@ -2750,11 +2827,10 @@ fn render_workspace(f: &mut Frame, area: Rect, state: &mut ExplorerState, theme:
                 // footer becomes the search input line (filtering now opens
                 // its own modal instead of taking over the footer).
                 let p = if data_tab.search_editing {
-                    let input = format!(
-                        "[search] {}_ [Enter] find  [Esc] cancel",
-                        data_tab.search_buffer
-                    );
-                    Paragraph::new(Span::styled(input, theme.accent()))
+                    let mut spans = vec![Span::styled("[search] ", theme.accent())];
+                    spans.extend(data_tab.search_buffer.line_spans(30, theme.accent()));
+                    spans.push(Span::styled("  [Enter] find  [Esc] cancel", theme.accent()));
+                    Paragraph::new(Line::from(spans))
                 } else {
                     let total_str = data_tab
                         .page
@@ -3139,7 +3215,7 @@ fn render_export_modal(
     modal: &ExportModalState,
     theme: &Theme,
 ) {
-    let width = 60.min(area.width.saturating_sub(4));
+    let width = 76.min(area.width.saturating_sub(4));
     let height = 10.min(area.height.saturating_sub(2));
 
     let popup_area = Rect {
@@ -3184,7 +3260,7 @@ fn render_export_modal(
             theme.dim()
         };
         let radio = if is_selected { "[● " } else { "[○ " };
-        format_spans.push(Span::styled(format!("{}{}] ", radio, fmt.name()), style));
+        format_spans.push(Span::styled(format!("{radio}{}] ", fmt.name().split(" (").next().unwrap_or_default()), style));
     }
     f.render_widget(Paragraph::new(Line::from(format_spans)), chunks[0]);
 
@@ -3197,10 +3273,15 @@ fn render_export_modal(
         .title(" Destination File Path ");
     let path_inner = path_block.inner(chunks[2]);
     f.render_widget(path_block, chunks[2]);
-    f.render_widget(Paragraph::new(modal.target_path.as_str()).style(theme.base()), path_inner);
+    let path_line = if modal.active_field == 1 {
+        Line::from(modal.target_path.line_spans(path_inner.width as usize, theme.base()))
+    } else {
+        Line::from(Span::styled(modal.target_path.text(), theme.base()))
+    };
+    f.render_widget(Paragraph::new(path_line), path_inner);
 
     // 3. Hints
-    let hint = "[Tab] Switch Field | [←/→] Change Format | [Enter] Export | [Esc] Cancel";
+    let hint = "[Tab] Field  [←/→] Format  [Enter] Export  [Esc] Cancel";
     f.render_widget(Paragraph::new(Span::styled(hint, theme.dim())).alignment(Alignment::Center), chunks[3]);
 }
 
@@ -3214,7 +3295,7 @@ fn render_filter_modal(f: &mut Frame, area: Rect, modal: &FilterModalState, them
         .map(|op| op.needs_value())
         .unwrap_or(true);
 
-    let width = 60.min(area.width.saturating_sub(4));
+    let width = 76.min(area.width.saturating_sub(4));
     // Up to 6 visible rows in the column list; the value row disappears
     // entirely for an operand-less operator (IS NULL and friends).
     let list_rows: u16 = (modal.columns.len().clamp(1, 6)) as u16;
@@ -3315,15 +3396,16 @@ fn render_filter_modal(f: &mut Frame, area: Rect, modal: &FilterModalState, them
             .title(" Value ");
         let val_inner = val_block.inner(chunks[2]);
         f.render_widget(val_block, chunks[2]);
-        let cursor = if modal.field == FilterModalField::Value { "_" } else { "" };
-        f.render_widget(
-            Paragraph::new(format!("{}{cursor}", modal.value)).style(theme.base()),
-            val_inner,
-        );
+        let value_line = if modal.field == FilterModalField::Value {
+            Line::from(modal.value.line_spans(val_inner.width as usize, theme.base()))
+        } else {
+            Line::from(Span::styled(modal.value.text(), theme.base()))
+        };
+        f.render_widget(Paragraph::new(value_line), val_inner);
     }
 
     // 4. Hint line
-    let hint = "[Tab] next field  [↑/↓ or j/k] change column/operator  [type] edit value  [Enter] apply  [Ctrl+X] clear filter  [Esc] cancel";
+    let hint = "[Tab] Field  [↑/↓] Change  [Enter] Apply  [Ctrl+X] Clear  [Esc] Cancel";
     let hint_idx = chunks.len() - 1;
     f.render_widget(
         Paragraph::new(Span::styled(hint, theme.dim())).alignment(Alignment::Center),
@@ -3816,7 +3898,7 @@ mod tests {
             row_detail_scroll: 0,
             search_query: String::new(),
             search_editing: false,
-            search_buffer: String::new(),
+            search_buffer: TextInput::default(),
         }
     }
 
@@ -3853,6 +3935,32 @@ mod tests {
         // No query -> no matches at all.
         tab.search_query.clear();
         assert!(search_matches(&tab).is_empty());
+    }
+
+    #[test]
+    fn test_set_page_keeps_headers_and_selection_valid_without_rows() {
+        let mut tab = tab_with(&["id"], vec![record(vec![Value::Int(1)]), record(vec![Value::Int(2)])]);
+        tab.selected_row = 1;
+        let empty = RecordPage { columns: Vec::new(), records: Vec::new(), ..tab.page.clone() };
+        tab.set_page(empty);
+        assert_eq!(tab.page.columns, ["id"]);
+        assert_eq!(tab.selected_row, 0);
+    }
+
+    #[test]
+    fn test_object_search_ignores_case_and_matches_qualified_names() {
+        let obj = |name: &str| {
+            let r = CollectionRef { namespace: Namespace("Shop".to_string()), name: name.to_string() };
+            (r, SearchKind::Table)
+        };
+        let mut s = ObjectSearchState {
+            query: TextInput::new("shop.JOB"),
+            results: vec![obj("jobs"), obj("users")],
+            selected: 0,
+        };
+        assert_eq!(s.matches().len(), 1);
+        s.query = TextInput::new("");
+        assert_eq!(s.matches().len(), 2);
     }
 
     fn cell_editor(original: Value) -> CellEditModalState {
@@ -4354,7 +4462,7 @@ mod tests {
         assert_eq!(modal.operators, ops.to_vec());
         assert_eq!(modal.column_idx, 0);
         assert_eq!(modal.op_idx, 0);
-        assert_eq!(modal.value, "");
+        assert_eq!(&*modal.value, "");
     }
 
     #[test]
@@ -4375,7 +4483,7 @@ mod tests {
         let modal = build_filter_modal(ops, &tab).expect("driver supports filtering");
         assert_eq!(modal.column_idx, 1);
         assert_eq!(modal.op_idx, 1);
-        assert_eq!(modal.value, "pending");
+        assert_eq!(&*modal.value, "pending");
     }
 
     // ---- Create-table form state ----
@@ -4429,14 +4537,14 @@ mod tests {
         m.add_column();
         assert_eq!(m.columns.len(), 3);
         // Focus is on the freshly added (last) row; move it up twice.
-        m.columns[2].name = "c".to_string();
+        m.columns[2].name = TextInput::new("c");
         m.reorder_column(-1);
         m.reorder_column(-1);
-        assert_eq!(m.columns[0].name, "c");
+        assert_eq!(&*m.columns[0].name, "c");
         assert_eq!(m.focus_row, 1);
         // Reorder past the top is a no-op.
         m.reorder_column(-1);
-        assert_eq!(m.columns[0].name, "c");
+        assert_eq!(&*m.columns[0].name, "c");
         // Drop the focused row; the last row can never be dropped.
         m.remove_column();
         assert_eq!(m.columns.len(), 2);
@@ -4451,8 +4559,8 @@ mod tests {
         let mut m = table_form();
         // Incomplete form → no SQL.
         assert!(m.sql_preview().is_none());
-        m.table_name = "t".to_string();
-        m.columns[0].name = "id".to_string();
+        m.table_name = TextInput::new("t");
+        m.columns[0].name = TextInput::new("id");
         m.columns[0].nullable = false;
         m.columns[0].primary_key = true;
         let sql = m.sql_preview().unwrap();
@@ -4465,11 +4573,11 @@ mod tests {
     #[test]
     fn test_create_database_preview() {
         let mut m = CreateDatabaseModalState {
-            name: String::new(),
+            name: TextInput::default(),
             driver_name: "MySQL 8.0".to_string(),
         };
         assert!(m.sql_preview().is_none());
-        m.name = "analytics".to_string();
+        m.name = TextInput::new("analytics");
         assert_eq!(
             m.sql_preview().as_deref(),
             Some("CREATE DATABASE `analytics`;")

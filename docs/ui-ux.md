@@ -163,7 +163,8 @@ Global:
 `ctrl+n` / `ctrl+w` / `ctrl+d` from the original concept were reassigned:
 `ctrl+n` sets a cell to NULL, `ctrl+w` cycles the console watch interval, and
 `ctrl+d` deletes a saved query. Tab management uses the unmodified `c` / `w`
-because the console editor never needs those letters.
+outside text fields; the console editor types those letters, so `alt+w` closes
+the tab from there.
 
 Editor:
 

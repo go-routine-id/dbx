@@ -47,9 +47,9 @@ pub async fn open_collection_tab(
         format!("{}.{}", cref.namespace, cref.name),
         column_meta.iter().map(|c| c.name.clone()).collect(),
     );
-    exp.tabs.push(WorkspaceTab::Table(crate::ui::screens::explorer::DataTab {
+    let mut tab = crate::ui::screens::explorer::DataTab {
         collection: cref,
-        page: rec_res,
+        page: rec_res.clone(),
         selected_row: 0,
         selected_col: 0,
         scroll_offset_x: 0,
@@ -66,8 +66,10 @@ pub async fn open_collection_tab(
         row_detail_scroll: 0,
         search_query: String::new(),
         search_editing: false,
-        search_buffer: String::new(),
-    }));
+        search_buffer: Default::default(),
+    };
+    tab.set_page(rec_res);
+    exp.tabs.push(WorkspaceTab::Table(tab));
     exp.active_tab_index = exp.tabs.len().saturating_sub(1);
     exp.focused_pane = FocusedPane::Workspace;
     Ok(())
@@ -739,7 +741,7 @@ pub async fn refresh_table_page(
                 filter: t.row_filter.clone(),
             };
             if let Ok(refreshed) = drv.records(cref, cur_page).await {
-                t.page = refreshed;
+                t.set_page(refreshed);
             }
         }
     }

@@ -59,6 +59,23 @@ use crate::sql::{
     render_buffer_sql, render_value_sql, single_row_suffix,
 };
 
+/// Open a new console tab and focus it.
+fn open_console(exp: &mut ExplorerState, toasts: &mut Toasts) {
+    let count = exp
+        .tabs
+        .iter()
+        .filter(|t| matches!(t, WorkspaceTab::Console(_)))
+        .count()
+        + 1;
+    exp.tabs.push(WorkspaceTab::Console(QueryConsole::new(
+        format!("console_{count}.sql"),
+        None,
+    )));
+    exp.active_tab_index = exp.tabs.len() - 1;
+    exp.focused_pane = FocusedPane::Workspace;
+    toasts.push(ToastKind::Info, "opened new SQL console".to_string());
+}
+
 /// Expand a leading `~/` to the user's home directory.
 fn expand_tilde(path: &str) -> std::path::PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
@@ -1056,33 +1073,29 @@ impl App {
                         KeyCode::Esc => {
                             exp.export_modal = None;
                         }
-                        KeyCode::Tab => {
+                        KeyCode::Tab | KeyCode::BackTab => {
                             modal.active_field = (modal.active_field + 1) % 2;
                         }
-                        KeyCode::Left | KeyCode::Right => {
-                            if modal.active_field == 0 {
-                                let formats = ExportFormat::ALL;
-                                let curr_idx = formats.iter().position(|f| *f == modal.format).unwrap_or(0);
-                                let next_idx = if key.code == KeyCode::Right {
-                                    (curr_idx + 1) % formats.len()
-                                } else {
-                                    (curr_idx + formats.len() - 1) % formats.len()
-                                };
-                                modal.format = formats[next_idx];
-                                let default_ext = modal.format.extension();
-                                modal.target_path = format!("~/dbx_export_{}.{}", modal.default_table_name, default_ext);
-                                modal.confirm_overwrite = false; // new path → re-confirm
+                        KeyCode::Left | KeyCode::Right if modal.active_field == 0 => {
+                            let formats = ExportFormat::ALL;
+                            let curr_idx = formats.iter().position(|f| *f == modal.format).unwrap_or(0);
+                            let next_idx = if key.code == KeyCode::Right {
+                                (curr_idx + 1) % formats.len()
+                            } else {
+                                (curr_idx + formats.len() - 1) % formats.len()
+                            };
+                            // Only the extension follows the format; a
+                            // path the user typed is theirs.
+                            let old_ext = format!(".{}", modal.format.extension());
+                            modal.format = formats[next_idx];
+                            if let Some(stem) = modal.target_path.strip_suffix(&old_ext) {
+                                modal.target_path =
+                                    format!("{stem}.{}", modal.format.extension()).into();
                             }
+                            modal.confirm_overwrite = false; // new path → re-confirm
                         }
-                        KeyCode::Backspace => {
-                            if modal.active_field == 1 {
-                                modal.target_path.pop();
-                                modal.confirm_overwrite = false; // path changed
-                            }
-                        }
-                        KeyCode::Char(c) => {
-                            if modal.active_field == 1 && !key.modifiers.contains(KeyModifiers::CONTROL) {
-                                modal.target_path.push(c);
+                        _ if modal.active_field == 1 => {
+                            if modal.target_path.edit_line(key) {
                                 modal.confirm_overwrite = false; // path changed
                             }
                         }
@@ -1113,6 +1126,14 @@ impl App {
                                     FilterModalField::Operator if value_shown => FilterModalField::Value,
                                     FilterModalField::Operator => FilterModalField::Column,
                                     FilterModalField::Value => FilterModalField::Column,
+                                };
+                            }
+                            KeyCode::BackTab => {
+                                modal.field = match modal.field {
+                                    FilterModalField::Column if value_shown => FilterModalField::Value,
+                                    FilterModalField::Column => FilterModalField::Operator,
+                                    FilterModalField::Operator => FilterModalField::Column,
+                                    FilterModalField::Value => FilterModalField::Operator,
                                 };
                             }
                             KeyCode::Up | KeyCode::Char('k')
@@ -1151,14 +1172,8 @@ impl App {
                                     modal.op_idx + 1
                                 };
                             }
-                            KeyCode::Backspace if modal.field == FilterModalField::Value => {
-                                modal.value.pop();
-                            }
-                            KeyCode::Char(c)
-                                if modal.field == FilterModalField::Value
-                                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                modal.value.push(c);
+                            _ if modal.field == FilterModalField::Value => {
+                                modal.value.edit_line(key);
                             }
                             _ => {}
                         }
@@ -1271,23 +1286,17 @@ impl App {
                 if let Some(s) = &mut exp.object_search {
                     match key.code {
                         KeyCode::Esc => exp.object_search = None,
-                        KeyCode::Backspace => {
-                            s.query.pop();
+                        // Arrows only: `j` and `k` are letters to search for.
+                        KeyCode::Up => s.selected = s.selected.saturating_sub(1),
+                        KeyCode::Down => {
+                            s.selected = (s.selected + 1).min(s.matches().len().saturating_sub(1));
                         }
-                        KeyCode::Up | KeyCode::Char('k') => s.selected = s.selected.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => {
-                            let n = s
-                                .results
-                                .iter()
-                                .filter(|(r, _)| {
-                                    r.name.contains(&s.query) || r.namespace.0.contains(&s.query)
-                                })
-                                .count();
-                            if n > 0 {
-                                s.selected = (s.selected + 1).min(n - 1);
+                        KeyCode::Char(_) | KeyCode::Backspace | KeyCode::Delete => {
+                            if s.query.edit_line(key) {
+                                s.selected = 0;
                             }
                         }
-                        KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => s.query.push(c),
+                        _ if s.query.edit_line(key) => {}
                         _ => {}
                     }
                     return;
@@ -1299,14 +1308,6 @@ impl App {
                 if let Some(imp) = &mut exp.import_csv_modal {
                     match key.code {
                         KeyCode::Esc => exp.import_csv_modal = None,
-                        KeyCode::Backspace if !imp.parsed => {
-                            imp.path.pop();
-                        }
-                        KeyCode::Char(c)
-                            if !imp.parsed && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                        {
-                            imp.path.push(c);
-                        }
                         KeyCode::Enter => {
                             if !imp.parsed {
                                 let resolved = expand_tilde(&imp.path);
@@ -1324,6 +1325,9 @@ impl App {
                                 }
                             }
                         }
+                        _ if !imp.parsed => {
+                            imp.path.edit_line(key);
+                        }
                         _ => {}
                     }
                     return;
@@ -1340,22 +1344,6 @@ impl App {
                         match input {
                             SchemaInput::AddColumn { name, ty, stage } => match key.code {
                                 KeyCode::Esc => close_input = true,
-                                KeyCode::Backspace => {
-                                    if *stage == 0 {
-                                        name.pop();
-                                    } else {
-                                        ty.pop();
-                                    }
-                                }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    if *stage == 0 {
-                                        name.push(c);
-                                    } else {
-                                        ty.push(c);
-                                    }
-                                }
                                 KeyCode::Enter => {
                                     if *stage == 0 {
                                         *stage = 1;
@@ -1368,18 +1356,13 @@ impl App {
                                         close_input = true;
                                     }
                                 }
-                                _ => {}
+                                _ => {
+                                    let field = if *stage == 0 { name } else { ty };
+                                    field.edit_line(key);
+                                }
                             },
                             SchemaInput::RenameTable { value } => match key.code {
                                 KeyCode::Esc => close_input = true,
-                                KeyCode::Backspace => {
-                                    value.pop();
-                                }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    value.push(c);
-                                }
                                 KeyCode::Enter => {
                                     let v = value.trim().to_string();
                                     pending_rename = Some(if v.is_empty() {
@@ -1389,18 +1372,12 @@ impl App {
                                     });
                                     close_input = true;
                                 }
-                                _ => {}
+                                _ => {
+                                    value.edit_line(key);
+                                }
                             },
                             SchemaInput::ChangeType { column, value } => match key.code {
                                 KeyCode::Esc => close_input = true,
-                                KeyCode::Backspace => {
-                                    value.pop();
-                                }
-                                KeyCode::Char(c)
-                                    if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                {
-                                    value.push(c);
-                                }
                                 KeyCode::Enter => {
                                     let v = value.trim().to_string();
                                     if !v.is_empty() {
@@ -1409,7 +1386,9 @@ impl App {
                                     }
                                     close_input = true;
                                 }
-                                _ => {}
+                                _ => {
+                                    value.edit_line(key);
+                                }
                             },
                         }
                     } else {
@@ -1435,21 +1414,21 @@ impl App {
                                 }
                                 KeyCode::Char('a') => {
                                     s.input = Some(SchemaInput::AddColumn {
-                                        name: String::new(),
-                                        ty: String::new(),
+                                        name: Default::default(),
+                                        ty: Default::default(),
                                         stage: 0,
                                     });
                                 }
                                 KeyCode::Char('r') => {
                                     s.input = Some(SchemaInput::RenameTable {
-                                        value: s.rename_table.clone().unwrap_or_default(),
+                                        value: s.rename_table.clone().unwrap_or_default().into(),
                                     });
                                 }
                                 KeyCode::Char('c') => {
                                     if let Some(col) = s.columns.get(s.selected) {
                                         s.input = Some(SchemaInput::ChangeType {
                                             column: col.name.clone(),
-                                            value: col.data_type.clone(),
+                                            value: col.data_type.clone().into(),
                                         });
                                     }
                                 }
@@ -1489,15 +1468,9 @@ impl App {
                             KeyCode::Right | KeyCode::Down => {
                                 c.kind = c.kind.cycle(1);
                             }
-                            KeyCode::Backspace => {
-                                c.name.pop();
+                            _ => {
+                                c.name.edit_line(key);
                             }
-                            KeyCode::Char(ch)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                c.name.push(ch);
-                            }
-                            _ => {}
                         }
                         return;
                     }
@@ -1510,19 +1483,11 @@ impl App {
                     if key.code != KeyCode::Enter {
                         match key.code {
                             KeyCode::Esc => exp.create_db_modal = None,
-                            KeyCode::Backspace => {
+                            _ => {
                                 if let Some(m) = &mut exp.create_db_modal {
-                                    m.name.pop();
+                                    m.name.edit_line(key);
                                 }
                             }
-                            KeyCode::Char(ch)
-                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                            {
-                                if let Some(m) = &mut exp.create_db_modal {
-                                    m.name.push(ch);
-                                }
-                            }
-                            _ => {}
                         }
                         return;
                     }
@@ -1547,58 +1512,77 @@ impl App {
                             KeyCode::Down if is_alt => m.reorder_column(1),
                             KeyCode::Up => m.move_row(-1),
                             KeyCode::Down => m.move_row(1),
-                            KeyCode::Left => m.cycle_type(-1),
-                            KeyCode::Right => m.cycle_type(1),
+                            KeyCode::Left if m.focused_buffer_mut().is_none() => m.cycle_type(-1),
+                            KeyCode::Right if m.focused_buffer_mut().is_none() => m.cycle_type(1),
                             // Ctrl+A / Ctrl+D: add / drop a column row. Plain
                             // a/d stay text — the form's name/default cells
                             // take literal characters.
                             KeyCode::Char('a') | KeyCode::Char('A') if is_ctrl => m.add_column(),
                             KeyCode::Char('d') | KeyCode::Char('D') if is_ctrl => m.remove_column(),
-                            KeyCode::Char(' ') if !is_ctrl => {
-                                // Space toggles the flag cells; on text cells
-                                // it is an ordinary space.
-                                match m.focus_col {
-                                    3 | 4 if m.focus_row > 0 => m.toggle_flag_cell(),
-                                    _ => {
-                                        if let Some(buf) = m.focused_buffer_mut() {
-                                            buf.push(' ');
-                                        }
-                                    }
+                            // Space flips the flag cells; on text cells it is
+                            // an ordinary space.
+                            KeyCode::Char(' ')
+                                if !is_ctrl && m.focus_row > 0 && matches!(m.focus_col, 3 | 4) =>
+                            {
+                                m.toggle_flag_cell();
+                            }
+                            // The length cell only takes digits.
+                            KeyCode::Char(ch)
+                                if !is_ctrl
+                                    && m.focus_col == 2
+                                    && m.focus_row > 0
+                                    && !ch.is_ascii_digit() => {}
+                            // The type and flag cells have no text to edit.
+                            _ => {
+                                if let Some(input) = m.focused_buffer_mut() {
+                                    input.edit_line(key);
                                 }
                             }
-                            KeyCode::Backspace => {
-                                if let Some(buf) = m.focused_buffer_mut() {
-                                    buf.pop();
-                                }
-                            }
-                            KeyCode::Char(ch) if !is_ctrl && !is_alt => {
-                                // The length cell only takes digits; the type
-                                // and flag cells ignore free text entirely.
-                                let is_len_cell = m.focus_col == 2 && m.focus_row > 0;
-                                if is_len_cell && !ch.is_ascii_digit() {
-                                    return;
-                                }
-                                if let Some(buf) = m.focused_buffer_mut() {
-                                    buf.push(ch);
-                                }
-                            }
-                            _ => {}
                         }
                         return;
                     }
                     // Enter → execute CREATE TABLE in the event loop.
                 }
 
-                // A tab in a text-input mode owns its letters: `q` typed into
-                // a search box must not quit dbx, and `?` must not open help.
+                // A tab in a text-input mode owns its keys: `q` typed into a
+                // search box must not quit dbx, and `?` must not open help.
                 // Esc still reaches the screen-level arm below, which is where
                 // every input mode is cancelled.
+                let in_workspace = exp.focused_pane == FocusedPane::Workspace;
                 let typing_into_a_field = key.code != KeyCode::Esc
+                    && in_workspace
                     && exp.active_tab().is_some_and(|t| match t {
                         WorkspaceTab::Table(t) => t.search_editing,
-                        WorkspaceTab::Console(c) => c.search_editing,
+                        WorkspaceTab::Console(c) => c.search_editing || c.popup.is_some(),
                         WorkspaceTab::Erd(_) => false,
                     });
+                // The console editor keeps Tab, Ctrl+B and friends, but its
+                // letters are SQL, never shortcuts.
+                let in_console_editor = in_workspace
+                    && exp.active_tab().is_some_and(|t| {
+                        matches!(t, WorkspaceTab::Console(c)
+                            if c.focused_subpane == ConsoleSubpane::Editor)
+                    });
+                let plain = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+
+                // `w` closes the tab wherever it isn't text; Alt+W works in
+                // the console editor too.
+                let closes_tab = key.code == KeyCode::Char('w')
+                    && ((plain && !in_console_editor) || key.modifiers == KeyModifiers::ALT);
+                if in_workspace && !typing_into_a_field && closes_tab && !exp.tabs.is_empty() {
+                    exp.tabs.remove(exp.active_tab_index);
+                    if exp.active_tab_index >= exp.tabs.len() && exp.active_tab_index > 0 {
+                        exp.active_tab_index -= 1;
+                    }
+                    // With no tab left there is nothing to do in the workspace,
+                    // so focus returns to the tree (unfolding it if needed).
+                    if exp.tabs.is_empty() {
+                        exp.focus_tree();
+                    }
+                    return;
+                }
 
                 match key.code {
                     _ if typing_into_a_field => {}
@@ -1638,6 +1622,15 @@ impl App {
                                 }
                                 WorkspaceTab::Console(c) if c.row_detail => {
                                     c.row_detail = false;
+                                    return;
+                                }
+                                WorkspaceTab::Table(t) if t.search_editing => {
+                                    t.search_editing = false;
+                                    t.search_buffer.clear();
+                                    return;
+                                }
+                                WorkspaceTab::Table(t) if t.row_detail => {
+                                    t.row_detail = false;
                                     return;
                                 }
                                 _ => {}
@@ -1707,10 +1700,13 @@ impl App {
                             }
                         }
                     }
-                    KeyCode::Char('?') => {
+                    KeyCode::Char('?') if !in_console_editor => {
                         self.help_open = true;
                     }
-                    KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    // In the editor Ctrl+E is "end of line".
+                    KeyCode::Char('e')
+                        if key.modifiers.contains(KeyModifiers::CONTROL) && !in_console_editor =>
+                    {
                         if let Some(tab) = exp.active_tab() {
                             match tab {
                                 WorkspaceTab::Table(t) => {
@@ -1718,7 +1714,7 @@ impl App {
                                     let path = format!("~/dbx_export_{}.{}", t.collection.name, default_fmt.extension());
                                     exp.export_modal = Some(ExportModalState {
                                         format: default_fmt,
-                                        target_path: path,
+                                        target_path: path.into(),
                                         active_field: 0,
                                         default_table_name: t.collection.name.clone(),
                                         collection: Some(t.collection.clone()),
@@ -1731,7 +1727,7 @@ impl App {
                                         let path = format!("~/dbx_export_query_result.{}", default_fmt.extension());
                                         exp.export_modal = Some(ExportModalState {
                                             format: default_fmt,
-                                            target_path: path,
+                                            target_path: path.into(),
                                             active_field: 0,
                                             default_table_name: "query_result".to_string(),
                                             collection: None,
@@ -1744,8 +1740,9 @@ impl App {
                                 WorkspaceTab::Erd(_) => {}
                             }
                         }
+                        return;
                     }
-                    KeyCode::Char('q') => {
+                    KeyCode::Char('q') if plain && !in_console_editor => {
                         self.should_quit = true;
                     }
                     _ => {}
@@ -1842,7 +1839,7 @@ impl App {
                                                 t.search_buffer.clear();
                                             }
                                             KeyCode::Enter => {
-                                                t.search_query = t.search_buffer.clone();
+                                                t.search_query = t.search_buffer.text();
                                                 t.search_editing = false;
                                                 // Jump to the first hit so the
                                                 // search does something visible.
@@ -1854,16 +1851,9 @@ impl App {
                                                     t.selected_col = c;
                                                 }
                                             }
-                                            KeyCode::Backspace => {
-                                                t.search_buffer.pop();
+                                            _ => {
+                                                t.search_buffer.edit_line(key);
                                             }
-                                            KeyCode::Char(c)
-                                                if !key.modifiers
-                                                    .contains(KeyModifiers::CONTROL) =>
-                                            {
-                                                t.search_buffer.push(c);
-                                            }
-                                            _ => {}
                                         }
                                     } else if t.row_detail {
                                         // Row-detail overlay: step the column
@@ -1965,7 +1955,7 @@ impl App {
                                         // Ctrl+Shift+I: import rows from a CSV file.
                                         exp.import_csv_modal = Some(
                                             crate::ui::screens::explorer::ImportCsvModalState {
-                                                path: String::new(),
+                                                path: Default::default(),
                                                 rows: Vec::new(),
                                                 parsed: false,
                                             },
@@ -1996,7 +1986,7 @@ impl App {
                                     }
                                     // `v` expands the selected row vertically —
                                     // the readable way to inspect a wide table.
-                                    KeyCode::Char('v') | KeyCode::Char('V') => {
+                                    KeyCode::Char('v') | KeyCode::Char('V') if plain => {
                                         t.row_detail = true;
                                         t.row_detail_scroll = 0;
                                     }
@@ -2027,7 +2017,7 @@ impl App {
                                     KeyCode::Char('g') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                                         if t.search_query.is_empty() {
                                             t.search_editing = true;
-                                            t.search_buffer = t.search_query.clone();
+                                            t.search_buffer = t.search_query.clone().into();
                                             return;
                                         }
                                         let hits = crate::ui::screens::explorer::search_matches(t);
@@ -2058,7 +2048,7 @@ impl App {
                                             }
                                         }
                                     }
-                                    KeyCode::Char('s') => {
+                                    KeyCode::Char('s') if plain => {
                                         // Each column cycles asc → desc → off,
                                         // and columns accumulate: sorting by a
                                         // second column keeps the first as the
@@ -2195,18 +2185,6 @@ impl App {
                                             }
                                         }
                                     }
-                                    KeyCode::Char('c') => {
-                                        if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                                            if let Some(row) = crate::ui::screens::explorer::visible_records(t).get(t.selected_row).copied() {
-                                                if let Some(val) = row.values.get(t.selected_col) {
-                                                    match ClipboardManager::copy_cell(val) {
-                                                        Ok(_) => self.toasts.push(ToastKind::Success, "copied cell to clipboard".to_string()),
-                                                        Err(e) => self.toasts.push(ToastKind::Error, e),
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
                                     KeyCode::Char('Y') => {
                                         if let Some(row) = crate::ui::screens::explorer::visible_records(t).get(t.selected_row).copied() {
                                             match ClipboardManager::copy_row_json(&t.page.columns, row) {
@@ -2323,9 +2301,6 @@ impl App {
                                                     c.set_text(sql);
                                                 }
                                             }
-                                            KeyCode::Backspace => {
-                                                popup.pop_filter();
-                                            }
                                             // Ctrl+D deletes the highlighted saved query.
                                             // (Modifier key, so it never clashes with the
                                             // plain-letter search filter.)
@@ -2358,12 +2333,7 @@ impl App {
                                                     popup.rebuild();
                                                 }
                                             }
-                                            KeyCode::Char(ch)
-                                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                            {
-                                                popup.push_filter(ch);
-                                            }
-                                            _ => {}
+                                            _ => popup.edit_filter(key),
                                         }
                                         return;
                                     }
@@ -2730,7 +2700,7 @@ impl App {
                                             c.search_buffer.clear();
                                         }
                                         KeyCode::Enter => {
-                                            c.search_query = c.search_buffer.clone();
+                                            c.search_query = c.search_buffer.text();
                                             c.search_editing = false;
                                             c.refresh_search_matches();
                                             if let Some(&(r, col)) =
@@ -2741,15 +2711,9 @@ impl App {
                                                 c.result_selected_col = col;
                                             }
                                         }
-                                        KeyCode::Backspace => {
-                                            c.search_buffer.pop();
+                                        _ => {
+                                            c.search_buffer.edit_line(key);
                                         }
-                                        KeyCode::Char(ch)
-                                            if !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                                        {
-                                            c.search_buffer.push(ch);
-                                        }
-                                        _ => {}
                                     },
                                     ConsoleSubpane::Result if c.row_detail => match key.code {
                                         // The expanded row owns every key
@@ -2859,7 +2823,7 @@ impl App {
                                             if key.modifiers.contains(KeyModifiers::CONTROL) =>
                                         {
                                             c.search_editing = true;
-                                            c.search_buffer = c.search_query.clone();
+                                            c.search_buffer = c.search_query.clone().into();
                                         }
                                         KeyCode::Char('g')
                                             if key.modifiers.contains(KeyModifiers::CONTROL) =>
@@ -3072,23 +3036,6 @@ impl App {
                             }
                         }
 
-                        if key.code == KeyCode::Char('w') && !exp.tabs.is_empty() {
-                            exp.tabs.remove(exp.active_tab_index);
-                            if exp.active_tab_index >= exp.tabs.len() && exp.active_tab_index > 0 {
-                                exp.active_tab_index -= 1;
-                            }
-                            // If the last tab was just closed, the workspace pane is now
-                            // empty and there's nothing to interact with there. Bounce
-                            // focus back to the tree so the user can pick another table
-                            // without manually pressing Tab/h. We only do this when the
-                            // tab list is fully empty — if other tabs remain, the user
-                            // probably wants to keep working in the workspace.
-                            if exp.tabs.is_empty() {
-                                // Nothing left in the workspace, so the tree
-                                // has to come back even if it was folded.
-                                exp.focus_tree();
-                            }
-                        }
                     }
                 }
             }
@@ -3148,50 +3095,27 @@ impl App {
                     // that's still a driver default (or blank).
                     let is_default_port = form.port.is_empty()
                         || CYCLE.iter().any(|d| {
-                            d.default_port() != 0 && form.port == d.default_port().to_string()
+                            d.default_port() != 0 && *form.port == d.default_port().to_string()
                         });
                     if is_default_port {
                         // SQLite is a file path — it has no port.
                         form.port = match next.default_port() {
                             0 => String::new(),
                             p => p.to_string(),
-                        };
+                        }
+                        .into();
                     }
                     form.driver = next;
                 }
-                KeyCode::Backspace => {
-                    let target_str = match form.focused_field {
-                        FormField::Name => &mut form.name,
-                        FormField::Driver => return,
-                        FormField::Host => &mut form.host,
-                        FormField::Port => &mut form.port,
-                        FormField::User => &mut form.user,
-                        FormField::Password => &mut form.password,
-                        FormField::Database => &mut form.database,
-                    };
-                    target_str.pop();
-                }
-                KeyCode::Char(c) => {
-                    if !key.modifiers.contains(KeyModifiers::CONTROL) {
-                        let target_str = match form.focused_field {
-                            FormField::Name => &mut form.name,
-                            FormField::Driver => return,
-                            FormField::Host => &mut form.host,
-                            FormField::Port => {
-                                if c.is_ascii_digit() {
-                                    &mut form.port
-                                } else {
-                                    return;
-                                }
-                            }
-                            FormField::User => &mut form.user,
-                            FormField::Password => &mut form.password,
-                            FormField::Database => &mut form.database,
-                        };
-                        target_str.push(c);
+                KeyCode::Char(c)
+                    if form.focused_field == FormField::Port
+                        && !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !c.is_ascii_digit() => {}
+                _ => {
+                    if let Some(input) = form.focused_input_mut() {
+                        input.edit_line(key);
                     }
                 }
-                _ => {}
             }
             return;
         }
@@ -3594,6 +3518,16 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
         if event::poll(TICK_CAP).context("failed to poll terminal events")? {
             match event::read().context("failed to read terminal event")? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
+            // Ctrl+C quits from anywhere. Checked first because the handlers
+            // below match letters and `c` means something to several of them.
+            // (Ctrl+Shift+C copies in the console editor.)
+            if key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                app.should_quit = true;
+                continue;
+            }
             // P5: while a form-modal test is in flight, ignore ALL key input so the user
             // can't edit fields, change driver, or save mid-ping. The spinner + toast
             // communicate progress; result delivered via tick poll.
@@ -3666,6 +3600,11 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     });
                     app.form_test_rx = Some(rx);
                 }
+                continue;
+            }
+            // Help covers the screen, so nothing behind it may react.
+            if app.help_open {
+                app.handle_key(key);
                 continue;
             }
             if matches!(app.mode, ScreenMode::Connected) {
@@ -3767,7 +3706,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     if let Some(modal) = &exp.export_modal {
                         if key.code == KeyCode::Enter {
                             let format = modal.format;
-                            let target_path = modal.target_path.clone();
+                            let target_path = modal.target_path.text();
                             let table_name = modal.default_table_name.clone();
                             let collection = modal.collection.clone();
                             let confirm_overwrite = modal.confirm_overwrite;
@@ -4112,17 +4051,6 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         }
                     }
 
-                    // These modals had their only event-loop key (Enter) handled
-                    // above. Everything else goes straight to them: the shortcuts
-                    // below would otherwise act on letters typed as a value.
-                    if exp.cell_edit_modal.is_some()
-                        || exp.insert_row_modal.is_some()
-                        || exp.sql_confirm_modal.is_some()
-                    {
-                        app.handle_key(key);
-                        continue;
-                    }
-
                     // 3b. Filter modal apply (Enter) / clear the active filter
                     // (Ctrl+X, a normal table-tab shortcut available whether
                     // or not the modal is open). Both re-fetch page 0 against
@@ -4151,7 +4079,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 Some(crate::driver::RowFilter {
                                     column: modal.columns.get(modal.column_idx)?.clone(),
                                     op: *modal.operators.get(modal.op_idx)?,
-                                    value: modal.value.clone(),
+                                    value: modal.value.text(),
                                 })
                             })
                         } else {
@@ -4165,7 +4093,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 Ok(refreshed) => {
                                     tab.row_filter = Some(new_filter);
                                     tab.filter_modal = None;
-                                    tab.page = refreshed;
+                                    tab.set_page(refreshed);
                                     tab.selected_row = 0;
                                 }
                                 Err(e) => {
@@ -4187,7 +4115,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     Ok(refreshed) => {
                                         tab.row_filter = None;
                                         tab.filter_modal = None;
-                                        tab.page = refreshed;
+                                        tab.set_page(refreshed);
                                         tab.selected_row = 0;
                                         app.toasts.push(ToastKind::Info, "filter cleared".to_string());
                                     }
@@ -4249,7 +4177,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         }
                         exp.object_search = Some(
                             crate::ui::screens::explorer::ObjectSearchState {
-                                query: String::new(),
+                                query: Default::default(),
                                 results,
                                 selected: 0,
                             },
@@ -4260,21 +4188,13 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     // Enter in the object search → open the highlighted object
                     // according to its kind.
                     if exp.object_search.is_some() && key.code == KeyCode::Enter {
-                        let hit = {
-                            let s = exp.object_search.as_ref().unwrap();
-                            let filtered: Vec<&(
-                                crate::driver::CollectionRef,
-                                crate::ui::screens::explorer::SearchKind,
-                            )> = s
-                                .results
-                                .iter()
-                                .filter(|(r, _)| {
-                                    r.name.contains(&s.query)
-                                        || r.namespace.0.contains(&s.query)
-                                })
-                                .collect();
-                            filtered.get(s.selected).map(|(r, k)| (r.clone(), *k))
-                        };
+                        let hit = exp.object_search.as_ref().and_then(|s| {
+                            s.matches().get(s.selected).map(|(r, k)| (r.clone(), *k))
+                        });
+                        // Nothing matches: keep the query so it can be fixed.
+                        if hit.is_none() {
+                            continue;
+                        }
                         exp.object_search = None;
                         if let Some((cref, kind)) = hit {
                             use crate::ui::screens::explorer::SearchKind;
@@ -4400,13 +4320,14 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     crate::ui::screens::explorer::SqlConfirmModalState {
                                         collection: crate::driver::CollectionRef {
                                             namespace: c.namespace.clone(),
-                                            name: c.name.clone(),
+                                            name: c.name.text(),
                                         },
                                         sql_query: sql,
                                         row_idx: 0,
                                         return_to: None,
                                     },
                                 );
+                                exp.create_object_modal = None;
                             }
                             None => {
                                 app.toasts.push(
@@ -4415,7 +4336,6 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 );
                             }
                         }
-                        exp.create_object_modal = None;
                         continue;
                     }
 
@@ -4580,6 +4500,10 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         ToastKind::Error,
                                         format!("import failed after {inserted} rows: {e}"),
                                     );
+                                    // The rows before the bad one are in.
+                                    if inserted > 0 {
+                                        refresh_table_page(exp, drv, &cref).await;
+                                    }
                                 }
                                 None => {
                                     app.toasts.push(
@@ -4596,8 +4520,24 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         continue;
                     }
 
+                    // Everything a dialog needs from this loop (its Enter) was
+                    // handled above. All other keys go straight to it: the
+                    // shortcuts below would act on letters typed into it, or
+                    // stack another overlay on top.
+                    if exp.modal_owns_keys()
+                        || exp.ddl_popup.is_some()
+                        || exp.explain_plan.is_some()
+                        || matches!(
+                            exp.active_tab(),
+                            Some(WorkspaceTab::Table(t)) if t.filter_modal.is_some()
+                        )
+                    {
+                        app.handle_key(key);
+                        continue;
+                    }
+
                     // Esc while a query runs cancels it. Checked before every
-                    // other Esc handler so the running query wins.
+                    // Esc handler below so the running query wins.
                     if key.code == KeyCode::Esc
                         && let Some(run) = app.query_run.take()
                     {
@@ -5034,6 +4974,9 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         && exp.focused_pane == FocusedPane::Tree
                     {
                         match key.code {
+                            KeyCode::Char('c') if key.modifiers.is_empty() => {
+                                open_console(exp, &mut app.toasts);
+                            }
                             KeyCode::Char('a') if !key.modifiers.contains(KeyModifiers::CONTROL) => {
                                 // Create an object: on a schema node the default
                                 // is a new schema; on a table node, an object in
@@ -5045,7 +4988,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                                 crate::ui::screens::explorer::CreateObjectModalState {
                                                     namespace: ns.clone(),
                                                     kind: crate::ui::screens::explorer::CreateKind::Schema,
-                                                    name: String::new(),
+                                                    name: Default::default(),
                                                 },
                                             );
                                         }
@@ -5054,7 +4997,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                                 crate::ui::screens::explorer::CreateObjectModalState {
                                                     namespace: cref.namespace.clone(),
                                                     kind: crate::ui::screens::explorer::CreateKind::Table,
-                                                    name: String::new(),
+                                                    name: Default::default(),
                                                 },
                                             );
                                         }
@@ -5095,7 +5038,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         }
                                         exp.create_db_modal = Some(
                                             crate::ui::screens::explorer::CreateDatabaseModalState {
-                                                name: String::new(),
+                                                name: Default::default(),
                                                 driver_name,
                                             },
                                         );
@@ -5140,7 +5083,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     }
                                 }
                             }
-                            KeyCode::Char('e') => {
+                            KeyCode::Char('e') if key.modifiers.is_empty() => {
                                 // Edit schema (ALTER). Gated on the DDL
                                 // capability so a NoSQL driver without
                                 // structured schema just explains instead of
@@ -5215,7 +5158,9 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     }
                                 }
                             }
-                            KeyCode::Char('g') | KeyCode::Char('G') => {
+                            KeyCode::Char('g') | KeyCode::Char('G')
+                                if !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                            {
                                 // Roadmap M3.6: ERD entry is capability-gated.
                                 // If the active driver can't lay out an ERD,
                                 // tell the user instead of opening an empty tab.
@@ -5435,7 +5380,12 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 }
                                 _ => false,
                             });
-                            if table_input_mode || exp.modal_owns_keys() {
+                            // The arms below are plain letters; a Ctrl/Alt chord
+                            // on the same letter is something else.
+                            let is_chord = key
+                                .modifiers
+                                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                            if table_input_mode || is_chord {
                                 app.handle_key(key);
                                 continue;
                             }
@@ -5741,12 +5691,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     }
                                 }
                                 KeyCode::Char('c') if !active_is_console => {
-                                    let count = exp.tabs.iter().filter(|t| matches!(t, WorkspaceTab::Console(_))).count() + 1;
-                                    let console_title = format!("console_{count}.sql");
-                                    exp.tabs.push(WorkspaceTab::Console(QueryConsole::new(console_title, None)));
-                                    exp.active_tab_index = exp.tabs.len().saturating_sub(1);
-                                    exp.focused_pane = FocusedPane::Workspace;
-                                    app.toasts.push(ToastKind::Info, "opened new SQL console".to_string());
+                                    open_console(exp, &mut app.toasts);
                                 }
                                 KeyCode::Char('n') if active_is_table => {
                                     if let Some(WorkspaceTab::Table(tab)) = exp.active_tab_mut() {
@@ -5755,11 +5700,19 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         next_page.filter = tab.row_filter.clone();
                                         let drv_clone = drv.clone();
                                         let cref_clone = tab.collection.clone();
-                                        if let Ok(new_rec_page) = drv_clone.records(&cref_clone, next_page).await {
-                                            if !new_rec_page.records.is_empty() {
-                                                tab.page = new_rec_page;
+                                        match drv_clone.records(&cref_clone, next_page).await {
+                                            Ok(next) if !next.records.is_empty() => {
+                                                tab.set_page(next);
                                                 tab.selected_row = 0;
                                             }
+                                            Ok(_) => app.toasts.push(
+                                                ToastKind::Info,
+                                                "already on the last page".to_string(),
+                                            ),
+                                            Err(e) => app.toasts.push(
+                                                ToastKind::Error,
+                                                format!("failed to load page: {e:#}"),
+                                            ),
                                         }
                                     }
                                 }
@@ -5770,9 +5723,15 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         prev_page.filter = tab.row_filter.clone();
                                         let drv_clone = drv.clone();
                                         let cref_clone = tab.collection.clone();
-                                        if let Ok(new_rec_page) = drv_clone.records(&cref_clone, prev_page).await {
-                                            tab.page = new_rec_page;
-                                            tab.selected_row = 0;
+                                        match drv_clone.records(&cref_clone, prev_page).await {
+                                            Ok(prev) => {
+                                                tab.set_page(prev);
+                                                tab.selected_row = 0;
+                                            }
+                                            Err(e) => app.toasts.push(
+                                                ToastKind::Error,
+                                                format!("failed to load page: {e:#}"),
+                                            ),
                                         }
                                     }
                                 }
@@ -5860,8 +5819,8 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                 // A pasted block goes into the console editor whole: one
                 // insert, one undo step, no per-character suggestion churn.
                 //
-                // Every other text field in the app — the connection form, every search and filter box — consumes
-                // `Char` events, and bracketed paste stops those arriving. So
+                // Every other text field in the app — the connection form,
+                // every search and filter box — consumes `Char` events, and bracketed paste stops those arriving. So
                 // the paste is replayed as key presses for them, which is
                 // exactly what the terminal used to send.
                 Event::Paste(text) => {
@@ -5879,6 +5838,12 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                             continue;
                         }
                     }
+                    let text_field_active = !app.help_open
+                        && (app.form_modal.is_some()
+                            || app
+                                .explorer_state
+                                .as_ref()
+                                .is_some_and(|exp| exp.text_field_active()));
                     let into_editor = app
                         .explorer_state
                         .as_mut()
@@ -5895,6 +5860,9 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                         });
                     match into_editor {
                         Some(c) => c.insert_text(&text),
+                        // Only into a text field: on a grid or the tree the
+                        // pasted letters would run as shortcuts.
+                        None if !text_field_active => {}
                         None => {
                             for ch in text.chars() {
                                 // Single-line fields would take a newline as
@@ -6241,6 +6209,54 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connected app with one workspace tab focused.
+    fn app_with_tab(tab: WorkspaceTab) -> App {
+        let mut app = App::new(AppConfig::default(), PathBuf::new());
+        let mut exp = ExplorerState::new(Vec::new(), crate::driver::Capabilities::EDIT_DATA);
+        exp.tabs.push(tab);
+        exp.focused_pane = FocusedPane::Workspace;
+        app.explorer_state = Some(exp);
+        app.mode = ScreenMode::Connected;
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+        app.handle_key(KeyEvent::new(code, modifiers));
+    }
+
+    /// `q` used to quit dbx and `w` to close the tab, query included, while
+    /// typing SQL.
+    #[test]
+    fn test_console_editor_letters_are_never_shortcuts() {
+        let console = QueryConsole::new("c".to_string(), Some(""));
+        let mut app = app_with_tab(WorkspaceTab::Console(console));
+        for c in "qw?e".chars() {
+            press(&mut app, KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::CONTROL);
+        press(&mut app, KeyCode::Char('e'), KeyModifiers::CONTROL);
+        assert!(!app.should_quit && !app.help_open);
+        let exp = app.explorer_state.as_ref().unwrap();
+        assert!(exp.export_modal.is_none());
+        let Some(WorkspaceTab::Console(c)) = exp.active_tab() else {
+            panic!("the console tab was closed");
+        };
+        assert_eq!(c.text(), "qw?e");
+
+        // Alt+W is the way to close it from the editor.
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::ALT);
+        assert!(app.explorer_state.as_ref().unwrap().tabs.is_empty());
+    }
+
+    #[test]
+    fn test_result_pane_keeps_the_letter_shortcuts() {
+        let mut console = QueryConsole::new("c".to_string(), Some(""));
+        console.focused_subpane = ConsoleSubpane::Result;
+        let mut app = app_with_tab(WorkspaceTab::Console(console));
+        press(&mut app, KeyCode::Char('w'), KeyModifiers::NONE);
+        assert!(app.explorer_state.as_ref().unwrap().tabs.is_empty());
+    }
 
     #[test]
     fn test_step_column_keeps_selection_inside_the_window() {

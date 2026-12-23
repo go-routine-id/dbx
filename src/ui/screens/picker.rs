@@ -9,6 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, ListSt
 
 use crate::config::{ConnectionConfig, DriverType};
 use crate::theme::Theme;
+use crate::ui::widgets::text_input::TextInput;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormField {
@@ -74,13 +75,13 @@ pub struct ConnectionForm {
     pub is_editing: bool,
     pub original_name: Option<String>,
     pub focused_field: FormField,
-    pub name: String,
+    pub name: TextInput,
     pub driver: DriverType,
-    pub host: String,
-    pub port: String,
-    pub user: String,
-    pub password: String,
-    pub database: String,
+    pub host: TextInput,
+    pub port: TextInput,
+    pub user: TextInput,
+    pub password: TextInput,
+    pub database: TextInput,
     /// TLS settings, preserved through edit so saving never downgrades them.
     pub ssl: bool,
     pub ssl_mode: Option<crate::config::SslMode>,
@@ -125,17 +126,18 @@ impl ConnectionForm {
             is_editing: false,
             original_name: None,
             focused_field: FormField::Name,
-            name: String::new(),
+            name: TextInput::default(),
             driver: DriverType::MySql,
-            host: env_default("DBX_DEFAULT_HOST"),
+            host: env_default("DBX_DEFAULT_HOST").into(),
             port: if env_port.is_empty() {
                 DriverType::MySql.default_port().to_string()
             } else {
                 env_port
-            },
-            user: env_default("DBX_DEFAULT_USER"),
-            password: env_default("DBX_DEFAULT_PASSWORD"),
-            database: env_default("DBX_DEFAULT_DATABASE"),
+            }
+            .into(),
+            user: env_default("DBX_DEFAULT_USER").into(),
+            password: env_default("DBX_DEFAULT_PASSWORD").into(),
+            database: env_default("DBX_DEFAULT_DATABASE").into(),
             ssl: false,
             ssl_mode: None,
             ssl_ca: None,
@@ -151,13 +153,13 @@ impl ConnectionForm {
             is_editing: true,
             original_name: Some(cfg.name.clone()),
             focused_field: FormField::Name,
-            name: cfg.name.clone(),
+            name: cfg.name.clone().into(),
             driver: cfg.driver.clone(),
-            host: cfg.host.clone(),
-            port: cfg.port.map(|p| p.to_string()).unwrap_or_else(|| cfg.driver.default_port().to_string()),
-            user: cfg.user.clone().unwrap_or_default(),
-            password: cfg.password.clone().unwrap_or_default(),
-            database: cfg.database.clone().unwrap_or_default(),
+            host: cfg.host.clone().into(),
+            port: cfg.port.map(|p| p.to_string()).unwrap_or_else(|| cfg.driver.default_port().to_string()).into(),
+            user: cfg.user.clone().unwrap_or_default().into(),
+            password: cfg.password.clone().unwrap_or_default().into(),
+            database: cfg.database.clone().unwrap_or_default().into(),
             ssl: cfg.ssl,
             ssl_mode: cfg.ssl_mode,
             ssl_ca: cfg.ssl_ca.clone(),
@@ -168,6 +170,19 @@ impl ConnectionForm {
         }
     }
 
+    /// The focused text field; `None` on the driver selector.
+    pub fn focused_input_mut(&mut self) -> Option<&mut TextInput> {
+        match self.focused_field {
+            FormField::Name => Some(&mut self.name),
+            FormField::Driver => None,
+            FormField::Host => Some(&mut self.host),
+            FormField::Port => Some(&mut self.port),
+            FormField::User => Some(&mut self.user),
+            FormField::Password => Some(&mut self.password),
+            FormField::Database => Some(&mut self.database),
+        }
+    }
+
     pub fn to_connection_config(&self) -> ConnectionConfig {
         ConnectionConfig {
             name: self.name.trim().to_string(),
@@ -175,7 +190,7 @@ impl ConnectionForm {
             host: if self.host.trim().is_empty() { crate::config::DEFAULT_HOST.to_string() } else { self.host.trim().to_string() },
             port: self.port.trim().parse::<u16>().ok(),
             user: if self.user.trim().is_empty() { None } else { Some(self.user.trim().to_string()) },
-            password: if self.password.is_empty() { None } else { Some(self.password.clone()) },
+            password: if self.password.is_empty() { None } else { Some(self.password.text()) },
             database: if self.database.trim().is_empty() { None } else { Some(self.database.trim().to_string()) },
             socket: None,
             ssl: self.ssl,
@@ -294,7 +309,7 @@ pub fn render_form_modal(
         ])
         .split(inner);
 
-    let render_input = |f: &mut Frame, r: Rect, field: FormField, val: &str, is_secret: bool| {
+    let render_input = |f: &mut Frame, r: Rect, field: FormField, val: &TextInput, is_secret: bool| {
         let is_focused = form.focused_field == field;
         let label_style = if is_focused {
             theme.accent().add_modifier(Modifier::BOLD)
@@ -333,23 +348,22 @@ pub fn render_form_modal(
                 spans.push(Span::styled(driver_str, theme.base()));
             }
         } else {
-            let display_text = if is_secret && !val.is_empty() {
-                if val.starts_with("$ENV:") {
-                    val.to_string()
-                } else {
-                    "•".repeat(val.len())
-                }
+            // A `$ENV:` reference names the secret, it isn't one.
+            let shown = if is_secret && !val.starts_with("$ENV:") {
+                val.masked()
             } else {
-                val.to_string()
+                val.clone()
             };
 
             if is_focused {
-                spans.push(Span::styled(display_text, theme.base().add_modifier(Modifier::BOLD)));
-                spans.push(Span::styled("█", theme.accent()));
+                spans.extend(shown.line_spans(
+                    (r.width as usize).saturating_sub(13),
+                    theme.base().add_modifier(Modifier::BOLD),
+                ));
             } else if val.is_empty() {
                 spans.push(Span::styled("(empty)", theme.dim()));
             } else {
-                spans.push(Span::styled(display_text, theme.base()));
+                spans.push(Span::styled(shown.text(), theme.base()));
             }
         }
 
@@ -357,15 +371,16 @@ pub fn render_form_modal(
         f.render_widget(p, r);
     };
 
+    let no_text = TextInput::default();
     for (i, &field) in FormField::ALL.iter().enumerate() {
         let (val, is_secret) = match field {
-            FormField::Name => (form.name.as_str(), false),
-            FormField::Driver => ("", false),
-            FormField::Host => (form.host.as_str(), false),
-            FormField::Port => (form.port.as_str(), false),
-            FormField::User => (form.user.as_str(), false),
-            FormField::Password => (form.password.as_str(), true),
-            FormField::Database => (form.database.as_str(), false),
+            FormField::Name => (&form.name, false),
+            FormField::Driver => (&no_text, false),
+            FormField::Host => (&form.host, false),
+            FormField::Port => (&form.port, false),
+            FormField::User => (&form.user, false),
+            FormField::Password => (&form.password, true),
+            FormField::Database => (&form.database, false),
         };
         render_input(f, chunks[i], field, val, is_secret);
     }
@@ -392,8 +407,7 @@ pub fn render_form_modal(
     }
 
     let footer = Line::from(vec![
-        Span::styled("[Tab/↓] Next  ", theme.dim()),
-        Span::styled("[Shift+Tab/↑] Prev  ", theme.dim()),
+        Span::styled("[Tab] Next  ", theme.dim()),
         Span::styled("[Ctrl+T] Test  ", theme.accent()),
         Span::styled("[Enter] Save  ", theme.accent()),
         Span::styled("[Esc] Cancel", theme.dim()),
