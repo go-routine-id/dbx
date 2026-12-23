@@ -4,18 +4,33 @@
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef, AssertSqlSafe};
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, Value,
+    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage,
+    RowFilter, RowSink, Value,
 };
 use crate::config::ConnectionConfig;
 
 /// Safely escapes a MySQL identifier by replacing backticks with double-backticks
 fn escape_ident(ident: &str) -> String {
     format!("`{}`", ident.replace('`', "``"))
+}
+
+/// ` WHERE …` for the filter, empty without one, and the value to bind.
+fn where_clause(filter: Option<&RowFilter>) -> (String, Option<&str>) {
+    let Some(f) = filter else {
+        return (String::new(), None);
+    };
+    let column = escape_ident(&f.column);
+    if f.op.needs_value() {
+        (format!(" WHERE {column} {} ?", f.op.label()), Some(&f.value))
+    } else {
+        (format!(" WHERE {column} {}", f.op.label()), None)
+    }
 }
 
 pub struct MySqlDriver {
@@ -376,26 +391,14 @@ impl Driver for MySqlDriver {
         let ns_esc = escape_ident(&c.namespace.0);
         let name_esc = escape_ident(&c.name);
 
-        // Build the optional WHERE clause once; both the COUNT and SELECT
-        // queries share it so paging stays correct against the filtered set.
-        let where_clause = page.filter.as_ref().map(|f| {
-            let col_esc = escape_ident(&f.column);
-            if f.op.needs_value() {
-                format!("WHERE {} {} ?", col_esc, f.op.label())
-            } else {
-                format!("WHERE {} {}", col_esc, f.op.label())
-            }
-        });
-        let needs_bind = page.filter.as_ref().map(|f| f.op.needs_value()).unwrap_or(false);
-        let filter_value = page.filter.as_ref().map(|f| f.value.clone());
+        // Both the COUNT and SELECT share the clause, so paging stays correct
+        // against the filtered set.
+        let (where_sql, bind_value) = where_clause(page.filter.as_ref());
 
-        let count_sql = match &where_clause {
-            Some(clause) => format!("SELECT COUNT(*) FROM {}.{} {}", ns_esc, name_esc, clause),
-            None => format!("SELECT COUNT(*) FROM {}.{}", ns_esc, name_esc),
-        };
+        let count_sql = format!("SELECT COUNT(*) FROM {ns_esc}.{name_esc}{where_sql}");
         let mut count_query = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql.as_str()));
-        if needs_bind {
-            count_query = count_query.bind(filter_value.clone().unwrap());
+        if let Some(v) = bind_value {
+            count_query = count_query.bind(v);
         }
         let total_records: Option<u64> = count_query
             .fetch_one(&self.pool)
@@ -403,21 +406,15 @@ impl Driver for MySqlDriver {
             .ok()
             .map(|(count,)| count.max(0) as u64);
 
-        let query = match &where_clause {
-            Some(clause) => format!(
-                "SELECT * FROM {}.{} {} LIMIT {} OFFSET {}",
-                ns_esc, name_esc, clause, page.limit, page.offset
-            ),
-            None => format!(
-                "SELECT * FROM {}.{} LIMIT {} OFFSET {}",
-                ns_esc, name_esc, page.limit, page.offset
-            ),
-        };
+        let query = format!(
+            "SELECT * FROM {ns_esc}.{name_esc}{where_sql} LIMIT {} OFFSET {}",
+            page.limit, page.offset
+        );
 
         let start = Instant::now();
         let mut select_query = sqlx::query(AssertSqlSafe(query.as_str()));
-        if needs_bind {
-            select_query = select_query.bind(filter_value.unwrap());
+        if let Some(v) = bind_value {
+            select_query = select_query.bind(v);
         }
         let rows = select_query
             .fetch_all(&self.pool)
@@ -447,6 +444,38 @@ impl Driver for MySqlDriver {
             page_size: page.limit,
             total_records,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let (where_sql, bind_value) = where_clause(filter);
+        let sql = format!(
+            "SELECT * FROM {}.{}{where_sql}",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name)
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql.as_str()));
+        if let Some(v) = bind_value {
+            query = query.bind(v);
+        }
+        let mut rows = query.fetch(&self.pool);
+        let mut has_columns = false;
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?
+        {
+            if !has_columns {
+                out.columns(row.columns().iter().map(|col| col.name().to_string()).collect()).await?;
+                has_columns = true;
+            }
+            out.row(convert_mysql_row(&row)?).await?;
+        }
+        Ok(())
     }
 
     async fn execute(&self, ns: &Namespace, query: &str) -> Result<QueryResult> {

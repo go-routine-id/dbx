@@ -5,13 +5,15 @@
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use tiberius::{AuthMethod, Client, ColumnType, Config, EncryptionLevel, Row};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, Value,
+    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage,
+    RowFilter, RowSink, Value,
 };
 use crate::config::{ConnectionConfig, SslMode};
 
@@ -46,6 +48,19 @@ fn mssql_filter_fragment(escaped_col: &str, op: FilterOp) -> Result<String> {
             other.label()
         ),
     })
+}
+
+/// ` WHERE …` for the filter, empty without one, and its parameters.
+fn where_clause(filter: Option<&RowFilter>) -> Result<(String, Vec<&dyn tiberius::ToSql>)> {
+    let Some(f) = filter else {
+        return Ok((String::new(), Vec::new()));
+    };
+    let fragment = mssql_filter_fragment(&escape_ident(&f.column), f.op)?;
+    let mut params: Vec<&dyn tiberius::ToSql> = Vec::new();
+    if f.op.needs_value() {
+        params.push(&f.value);
+    }
+    Ok((format!(" WHERE {fragment}"), params))
 }
 
 pub struct MssqlDriver {
@@ -545,21 +560,9 @@ impl Driver for MssqlDriver {
     async fn records(&self, c: &CollectionRef, page: Page) -> Result<RecordPage> {
         let table = format!("{}.{}", escape_ident(&c.namespace.0), escape_ident(&c.name));
 
-        // Build the optional WHERE clause and its bound parameter once, so
-        // the COUNT query and the paged SELECT below see the exact same
-        // filtered set. `None` filter keeps both queries byte-identical to
-        // the unfiltered form (empty where_clause, empty params).
-        let mut params: Vec<&dyn tiberius::ToSql> = Vec::new();
-        let where_clause = match &page.filter {
-            Some(f) => {
-                let fragment = mssql_filter_fragment(&escape_ident(&f.column), f.op)?;
-                if f.op.needs_value() {
-                    params.push(&f.value);
-                }
-                format!(" WHERE {fragment}")
-            }
-            None => String::new(),
-        };
+        // The COUNT query and the paged SELECT below share the clause, so
+        // they see the exact same filtered set.
+        let (where_clause, params) = where_clause(page.filter.as_ref())?;
 
         let count_sql = format!("SELECT COUNT(*) FROM {table}{where_clause}");
         let mut client = self.client.lock().await;
@@ -616,6 +619,38 @@ impl Driver for MssqlDriver {
             page_size: page.limit,
             total_records,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let (where_clause, params) = where_clause(filter)?;
+        let sql = format!(
+            "SELECT * FROM {}.{}{where_clause}",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name)
+        );
+        let mut client = self.client.lock().await;
+        let mut stream = client
+            .query(sql.as_str(), &params)
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?;
+        if let Some(columns) = stream.columns().await? {
+            let names = columns.iter().map(|col| col.name().to_string()).collect();
+            out.columns(names).await?;
+        }
+        let mut rows = stream.into_row_stream();
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?
+        {
+            out.row(convert_mssql_row(&row)?).await?;
+        }
+        Ok(())
     }
 
     async fn execute(&self, _ns: &Namespace, query: &str) -> Result<QueryResult> {

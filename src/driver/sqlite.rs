@@ -16,12 +16,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::{AssertSqlSafe, Column, Row, TypeInfo, ValueRef};
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, Value,
+    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage,
+    RowFilter, RowSink, Value,
 };
 use crate::config::ConnectionConfig;
 
@@ -35,6 +37,25 @@ fn escape_ident(ident: &str) -> String {
 /// Escape a string *literal* for the pragmas that take a quoted argument.
 fn escape_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
+}
+
+/// ` WHERE …` for the filter, empty without one, and the value to bind.
+fn where_clause(filter: Option<&RowFilter>) -> Result<(String, Option<&str>)> {
+    let Some(f) = filter else {
+        return Ok((String::new(), None));
+    };
+    if matches!(f.op, FilterOp::Exists | FilterOp::NotExists) {
+        return Err(anyhow!(
+            "SQLite filters don't support the '{}' operator",
+            f.op.label()
+        ));
+    }
+    let column = escape_ident(&f.column);
+    Ok(if f.op.needs_value() {
+        (format!(" WHERE {column} {} ?", f.op.label()), Some(&f.value))
+    } else {
+        (format!(" WHERE {column} {}", f.op.label()), None)
+    })
 }
 
 pub struct SqliteDriver {
@@ -312,29 +333,9 @@ impl Driver for SqliteDriver {
         let ns_esc = escape_ident(&c.namespace.0);
         let name_esc = escape_ident(&c.name);
 
-        // Build the WHERE clause (if any) once, along with the bind value
-        // it needs — shared by the COUNT and SELECT queries so the total
-        // and the page are computed against the same filtered set.
-        let (where_sql, bind_val): (String, Option<&str>) = match &page.filter {
-            Some(f) if matches!(f.op, FilterOp::Exists | FilterOp::NotExists) => {
-                return Err(anyhow!(
-                    "SQLite filters don't support the '{}' operator",
-                    f.op.label()
-                ));
-            }
-            Some(f) => {
-                let col_esc = escape_ident(&f.column);
-                if f.op.needs_value() {
-                    (
-                        format!(" WHERE {} {} ?", col_esc, f.op.label()),
-                        Some(f.value.as_str()),
-                    )
-                } else {
-                    (format!(" WHERE {} {}", col_esc, f.op.label()), None)
-                }
-            }
-            None => (String::new(), None),
-        };
+        // Shared by the COUNT and SELECT queries, so the total and the page
+        // are computed against the same filtered set.
+        let (where_sql, bind_val) = where_clause(page.filter.as_ref())?;
 
         let count_sql = format!("SELECT COUNT(*) FROM {ns_esc}.{name_esc}{where_sql}");
         let mut count_query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(count_sql.as_str()));
@@ -376,6 +377,38 @@ impl Driver for SqliteDriver {
             page_size: page.limit,
             total_records,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let (where_sql, bind_value) = where_clause(filter)?;
+        let sql = format!(
+            "SELECT * FROM {}.{}{where_sql}",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name)
+        );
+        let mut query = sqlx::query(AssertSqlSafe(sql.as_str()));
+        if let Some(v) = bind_value {
+            query = query.bind(v);
+        }
+        let mut rows = query.fetch(&self.pool);
+        let mut has_columns = false;
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?
+        {
+            if !has_columns {
+                out.columns(row.columns().iter().map(|col| col.name().to_string()).collect()).await?;
+                has_columns = true;
+            }
+            out.row(convert_sqlite_row(&row)?).await?;
+        }
+        Ok(())
     }
 
     /// SQLite has no `search_path`; the namespace is already part of every

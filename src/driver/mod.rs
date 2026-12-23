@@ -136,6 +136,16 @@ pub enum Value {
 }
 
 impl Value {
+    /// Roughly how much text or binary data the value holds.
+    fn text_bytes(&self) -> usize {
+        match self {
+            Value::Decimal(s) | Value::String(s) | Value::DateTime(s) => s.len(),
+            Value::Bytes(b) => b.len(),
+            Value::Json(j) => j.to_string().len(),
+            _ => 0,
+        }
+    }
+
     /// Formats the value for display in table cells.
     pub fn display_str(&self) -> String {
         match self {
@@ -263,6 +273,64 @@ impl Default for Page {
     }
 }
 
+/// What a [`RowSink`] passes on. A channel that closes without `Done` was
+/// cut short.
+pub enum RowMessage {
+    /// Sent before any row; may be missing when there are none.
+    Columns(Vec<String>),
+    Rows(Vec<Record>),
+    Done,
+}
+
+/// The sending end of a streamed read. Rows travel in batches limited by
+/// count and by size, so wide rows don't pile up in memory either.
+pub struct RowSink {
+    tx: tokio::sync::mpsc::Sender<RowMessage>,
+    batch: Vec<Record>,
+    batch_bytes: usize,
+}
+
+impl RowSink {
+    const MAX_ROWS: usize = 500;
+    const MAX_BYTES: usize = 1 << 20;
+
+    pub fn channel() -> (Self, tokio::sync::mpsc::Receiver<RowMessage>) {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        (Self { tx, batch: Vec::new(), batch_bytes: 0 }, rx)
+    }
+
+    pub async fn columns(&mut self, columns: Vec<String>) -> Result<()> {
+        self.send(RowMessage::Columns(columns)).await
+    }
+
+    pub async fn row(&mut self, record: Record) -> Result<()> {
+        self.batch_bytes += record.values.iter().map(Value::text_bytes).sum::<usize>();
+        self.batch.push(record);
+        if self.batch.len() >= Self::MAX_ROWS || self.batch_bytes >= Self::MAX_BYTES {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn finish(mut self) -> Result<()> {
+        self.flush().await?;
+        self.send(RowMessage::Done).await
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        self.batch_bytes = 0;
+        let batch = std::mem::take(&mut self.batch);
+        self.send(RowMessage::Rows(batch)).await
+    }
+
+    async fn send(&self, message: RowMessage) -> Result<()> {
+        self.tx
+            .send(message)
+            .await
+            .map_err(|_| anyhow::anyhow!("the reader of the rows stopped"))
+    }
+}
+
 /// What the console's text means, so the shared console can split it into
 /// statements and judge "destructive" the way the target server would.
 /// SQL is the default; the key-value and document drivers speak their own
@@ -306,6 +374,15 @@ pub trait Driver: Send + Sync {
     async fn collections(&self, ns: &Namespace) -> Result<Vec<Collection>>;
     async fn collection_meta(&self, c: &CollectionRef) -> Result<CollectionMeta>;
     async fn records(&self, c: &CollectionRef, page: Page) -> Result<RecordPage>;
+
+    /// Send every row matching `filter` to `out` as it arrives, holding only
+    /// a few at a time, so the size of the table doesn't matter.
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()>;
 
     /// Row-filter operators this driver's `records()` can translate for the
     /// current collection. Empty (the default) means no server-side filter —

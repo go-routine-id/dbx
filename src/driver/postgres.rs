@@ -4,18 +4,37 @@
 use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow};
 use async_trait::async_trait;
+use futures_util::TryStreamExt;
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions, PgRow};
 use sqlx::{Column, Row, TypeInfo, ValueRef, AssertSqlSafe};
 
 use super::{
     Capabilities, Collection, CollectionMeta, CollectionRef, ColumnMeta, Driver, DriverInfo,
-    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage, Value,
+    FilterOp, ForeignKeyMeta, IndexMeta, Namespace, Page, QueryResult, Record, RecordPage,
+    RowFilter, RowSink, Value,
 };
 use crate::config::ConnectionConfig;
 
 /// Safely escapes a PostgreSQL identifier by wrapping it in double quotes and escaping inner quotes.
 fn escape_ident(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+/// ` WHERE …` for the filter, empty without one.
+///
+/// The value goes in as a literal: PostgreSQL then reads it as the column's
+/// own type, where a text parameter could not be compared with a number.
+fn where_clause(filter: Option<&RowFilter>) -> String {
+    match filter {
+        Some(f) if f.op.needs_value() => format!(
+            " WHERE {} {} {}",
+            escape_ident(&f.column),
+            f.op.label(),
+            crate::sql::render_text_sql(&f.value, "PostgreSQL")
+        ),
+        Some(f) => format!(" WHERE {} {}", escape_ident(&f.column), f.op.label()),
+        None => String::new(),
+    }
 }
 
 pub struct PostgresDriver {
@@ -476,19 +495,7 @@ impl Driver for PostgresDriver {
         let ns_esc = escape_ident(&c.namespace.0);
         let name_esc = escape_ident(&c.name);
 
-        // The value goes in as a literal: PostgreSQL then reads it as the
-        // column's own type, where a text parameter could not be compared
-        // with a number at all.
-        let where_clause = match &page.filter {
-            Some(f) if f.op.needs_value() => format!(
-                " WHERE {} {} {}",
-                escape_ident(&f.column),
-                f.op.label(),
-                crate::sql::render_text_sql(&f.value, "PostgreSQL")
-            ),
-            Some(f) => format!(" WHERE {} {}", escape_ident(&f.column), f.op.label()),
-            None => String::new(),
-        };
+        let where_clause = where_clause(page.filter.as_ref());
 
         let count_sql = format!("SELECT COUNT(*) FROM {}.{}{}", ns_esc, name_esc, where_clause);
         let total_records: Option<u64> = sqlx::query_as::<_, (i64,)>(AssertSqlSafe(count_sql.as_str()))
@@ -531,6 +538,34 @@ impl Driver for PostgresDriver {
             page_size: page.limit,
             total_records,
         })
+    }
+
+    async fn stream_records(
+        &self,
+        c: &CollectionRef,
+        filter: Option<&RowFilter>,
+        out: &mut RowSink,
+    ) -> Result<()> {
+        let sql = format!(
+            "SELECT * FROM {}.{}{}",
+            escape_ident(&c.namespace.0),
+            escape_ident(&c.name),
+            where_clause(filter)
+        );
+        let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&self.pool);
+        let mut has_columns = false;
+        while let Some(row) = rows
+            .try_next()
+            .await
+            .with_context(|| format!("failed to fetch records for {}", c))?
+        {
+            if !has_columns {
+                out.columns(row.columns().iter().map(|col| col.name().to_string()).collect()).await?;
+                has_columns = true;
+            }
+            out.row(convert_postgres_row(&row)?).await?;
+        }
+        Ok(())
     }
 
     async fn execute(&self, ns: &Namespace, query: &str) -> Result<QueryResult> {
