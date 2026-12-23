@@ -3769,6 +3769,18 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     None
                                 };
 
+                                // Redis and MongoDB have no SQL of their own;
+                                // their exports stay MySQL-flavoured.
+                                let info = drv.info();
+                                let sql_target = crate::export::SqlTarget {
+                                    table: &table_name,
+                                    namespace: collection.as_ref().map(|c| c.namespace.0.as_str()),
+                                    driver_name: if drv.console_dialect().is_sql() {
+                                        &info.name
+                                    } else {
+                                        "MySQL"
+                                    },
+                                };
                                 let content: Result<Vec<u8>, String> = match format {
                                     ExportFormat::Csv => {
                                         Ok(Exporter::format_csv(&cols, &recs).into_bytes())
@@ -3777,13 +3789,13 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                         .map(String::into_bytes)
                                         .map_err(|e| format!("JSON export error: {e:#}")),
                                     ExportFormat::SqlInsert => Ok(Exporter::format_sql_insert(
-                                        &table_name,
+                                        &sql_target,
                                         &cols,
                                         &recs,
                                     )
                                     .into_bytes()),
                                     ExportFormat::SqlDump => Ok(Exporter::format_sql_dump(
-                                        &table_name,
+                                        &sql_target,
                                         ddl.as_deref(),
                                         &cols,
                                         &recs,

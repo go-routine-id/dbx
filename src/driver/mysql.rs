@@ -701,6 +701,10 @@ fn convert_mysql_row(row: &MySqlRow) -> Result<Record> {
                     Value::DateTime(dt.to_string())
                 } else if let Ok(d) = row.try_get::<sqlx::types::chrono::NaiveDate, _>(i) {
                     Value::DateTime(d.to_string())
+                } else if let Ok(t) = row.try_get::<sqlx::mysql::types::MySqlTime, _>(i) {
+                    // Not `NaiveTime`: a MySQL TIME can be negative or go
+                    // past 24 hours.
+                    Value::DateTime(t.to_string())
                 } else if let Ok(s) = row.try_get::<String, _>(i) {
                     Value::DateTime(s)
                 } else {

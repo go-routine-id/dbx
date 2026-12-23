@@ -640,11 +640,28 @@ impl Driver for PostgresDriver {
 
     async fn definition(&self, c: &CollectionRef) -> Result<String> {
         let meta = self.collection_meta(c).await?;
+        // The catalog's own spelling: `udt_name` in the metadata has neither
+        // the length of a varchar nor the precision of a numeric.
+        let full_types: std::collections::HashMap<String, String> = sqlx::query_as(
+            "SELECT a.attname::text, format_type(a.atttypid, a.atttypmod) \
+             FROM pg_attribute a \
+             JOIN pg_class t ON t.oid = a.attrelid \
+             JOIN pg_namespace n ON n.oid = t.relnamespace \
+             WHERE n.nspname = $1 AND t.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped",
+        )
+        .bind(&c.namespace.0)
+        .bind(&c.name)
+        .fetch_all(&self.pool)
+        .await
+        .with_context(|| format!("failed to read column types for {}", c))?
+        .into_iter()
+        .collect();
         let mut ddl = format!("CREATE TABLE {}.{} (\n", escape_ident(&c.namespace.0), escape_ident(&c.name));
 
         let mut lines = Vec::new();
         for col in &meta.columns {
-            let mut line = format!("    {} {}", escape_ident(&col.name), col.data_type.to_uppercase());
+            let data_type = full_types.get(&col.name).unwrap_or(&col.data_type);
+            let mut line = format!("    {} {}", escape_ident(&col.name), data_type);
             if !col.is_nullable {
                 line.push_str(" NOT NULL");
             }
@@ -843,6 +860,10 @@ fn convert_postgres_row(row: &PgRow) -> Result<Record> {
                     Value::DateTime(ndt.to_string())
                 } else if let Ok(d) = row.try_get::<sqlx::types::chrono::NaiveDate, _>(i) {
                     Value::DateTime(d.to_string())
+                } else if let Ok(t) = row.try_get::<sqlx::types::chrono::NaiveTime, _>(i) {
+                    Value::DateTime(t.to_string())
+                } else if let Ok(t) = row.try_get::<sqlx::postgres::types::PgTimeTz, _>(i) {
+                    Value::DateTime(format!("{}{}", t.time, t.offset))
                 } else if let Ok(s) = row.try_get::<String, _>(i) {
                     Value::DateTime(s)
                 } else {

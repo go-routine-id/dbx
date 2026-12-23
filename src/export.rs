@@ -7,6 +7,7 @@ use serde_json::{Map, Value as JsonValue};
 
 use crate::clipboard::value_to_json;
 use crate::driver::{Record, Value};
+use crate::sql::{QuoteStyle, quote_ident, quote_style_for, render_text_sql};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
@@ -44,6 +45,131 @@ impl ExportFormat {
             ExportFormat::SqlDump => "sql",
             ExportFormat::Xlsx => "xlsx",
         }
+    }
+}
+
+/// The table SQL exports write to, in the syntax of the database the data
+/// came from.
+pub struct SqlTarget<'a> {
+    pub table: &'a str,
+    /// `None` for a console result, which has no source table.
+    pub namespace: Option<&'a str>,
+    /// `DriverInfo::name`.
+    pub driver_name: &'a str,
+}
+
+impl SqlTarget<'_> {
+    /// Quoted name, with its schema where that is how the driver's own
+    /// `CREATE TABLE` names it. MySQL and SQLite leave it out, so a dump can
+    /// be loaded into another database.
+    fn quoted(&self) -> String {
+        let table = quote_ident(self.table, self.driver_name);
+        let qualify = !self.is("mysql") && !self.is("sqlite");
+        match self.namespace.filter(|_| qualify) {
+            Some(ns) => format!("{}.{table}", quote_ident(ns, self.driver_name)),
+            None => table,
+        }
+    }
+
+    fn is(&self, driver: &str) -> bool {
+        self.driver_name.to_lowercase().contains(driver)
+    }
+
+    /// A line break in the name would end the comment.
+    fn header(&self) -> String {
+        let name = self.quoted().replace(['\n', '\r'], " ");
+        format!("-- Exported by dbx ({})\n-- Table: {name}\n\n", self.driver_name)
+    }
+
+    fn inserts(&self, columns: &[String], records: &[Record]) -> String {
+        let table = self.quoted();
+        let columns = columns
+            .iter()
+            .map(|c| quote_ident(c, self.driver_name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        records
+            .iter()
+            .map(|rec| {
+                let values = rec
+                    .values
+                    .iter()
+                    .map(|v| self.literal(v))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("INSERT INTO {table} ({columns}) VALUES ({values});\n")
+            })
+            .collect()
+    }
+
+    fn literal(&self, val: &Value) -> String {
+        let text = |t: &str| render_text_sql(t, self.driver_name);
+        let sql_server = quote_style_for(self.driver_name) == QuoteStyle::Bracket;
+        match val {
+            Value::Null => "NULL".to_string(),
+            // SQL Server has no boolean literal.
+            Value::Bool(b) if sql_server => u8::from(*b).to_string(),
+            Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+            Value::Int(n) => n.to_string(),
+            Value::UInt(u) => u.to_string(),
+            // `{:?}` keeps `25.0` a float instead of turning it into `25`.
+            Value::Float(f) if f.is_finite() => format!("{f:?}"),
+            Value::Float(f) if self.is("sqlite") && f.is_infinite() => {
+                if *f > 0.0 { "9e999" } else { "-9e999" }.to_string()
+            }
+            Value::Float(f) => text(&f.to_string()),
+            Value::Decimal(s) => s.clone(),
+            Value::Bytes(b) => {
+                let hex: String = b.iter().map(|byte| format!("{byte:02X}")).collect();
+                if self.is("postgres") {
+                    format!("'\\x{hex}'")
+                } else if sql_server {
+                    format!("0x{hex}")
+                } else if self.is("clickhouse") {
+                    format!("unhex('{hex}')")
+                } else {
+                    format!("X'{hex}'")
+                }
+            }
+            Value::String(_) | Value::Json(_) | Value::DateTime(_) => {
+                let shown = val.display_str();
+                // Without N, SQL Server squeezes the text into the code page.
+                let prefix = if sql_server && !shown.is_ascii() { "N" } else { "" };
+                format!("{prefix}{}", text(&shown))
+            }
+        }
+    }
+
+    /// PostgreSQL drops a serial column's sequence together with the table,
+    /// but the DDL still names it. Returns the statements that recreate the
+    /// sequences before the table, and those that move them past the data.
+    fn sequences(&self, ddl: &str) -> (String, String) {
+        let (mut before, mut after) = (String::new(), String::new());
+        if !self.is("postgres") {
+            return (before, after);
+        }
+        for line in ddl.lines().map(str::trim) {
+            let Some((column, default)) = line.split_once(" DEFAULT nextval('") else {
+                continue;
+            };
+            let Some((sequence, _)) = default.split_once("'::regclass)") else {
+                continue;
+            };
+            // `"name" TYPE …`: the quoted name ends before the type.
+            let Some(end) = column.rfind("\" ") else {
+                continue;
+            };
+            let column = &column[..=end];
+            before.push_str(&format!(
+                "CREATE SEQUENCE IF NOT EXISTS {};\n",
+                sequence.replace("''", "'")
+            ));
+            after.push_str(&format!(
+                "SELECT setval('{sequence}', (SELECT COALESCE(MAX({column}), 1) FROM {}));\n",
+                self.quoted()
+            ));
+        }
+        (before, after)
     }
 }
 
@@ -101,37 +227,14 @@ impl Exporter {
             .context("failed to serialize export dataset to JSON")
     }
 
-    /// Formats dataset as standard SQL `INSERT INTO ...` statements
-    pub fn format_sql_insert(table_name: &str, columns: &[String], records: &[Record]) -> String {
+    /// Formats dataset as `INSERT INTO ...` statements for the source database
+    pub fn format_sql_insert(target: &SqlTarget, columns: &[String], records: &[Record]) -> String {
+        let mut out = target.header();
         if records.is_empty() || columns.is_empty() {
-            return format!("-- No records to export for table `{table_name}`\n");
+            out.push_str("-- No records to export\n");
+        } else {
+            out.push_str(&target.inserts(columns, records));
         }
-
-        let mut out = String::new();
-        let cols_escaped = columns
-            .iter()
-            .map(|c| format!("`{}`", c.replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        out.push_str(&format!("-- Exported by dbx\n-- Table: `{table_name}`\n\n"));
-
-        for rec in records {
-            let vals = rec
-                .values
-                .iter()
-                .map(|v| escape_sql_value(v))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            out.push_str(&format!(
-                "INSERT INTO `{}` ({}) VALUES ({});\n",
-                table_name.replace('`', "``"),
-                cols_escaped,
-                vals
-            ));
-        }
-
         out
     }
 
@@ -139,56 +242,36 @@ impl Exporter {
     /// could supply it) followed by one INSERT per row. `ddl = None` happens
     /// for console-result exports, which have no originating table.
     pub fn format_sql_dump(
-        table_name: &str,
+        target: &SqlTarget,
         ddl: Option<&str>,
         columns: &[String],
         records: &[Record],
     ) -> String {
-        let mut out = format!("-- Exported by dbx\n-- Table: `{table_name}`\n\n");
-        match ddl {
-            Some(ddl) if !ddl.trim().is_empty() => {
+        let mut out = target.header();
+        let mut after_data = String::new();
+        match ddl.map(str::trim_end).filter(|d| !d.trim().is_empty()) {
+            Some(ddl) => {
+                let (before, after) = target.sequences(ddl);
+                after_data = after;
                 out.push_str("-- Structure\n");
-                out.push_str(&format!(
-                    "DROP TABLE IF EXISTS `{}`;\n",
-                    table_name.replace('`', "``")
-                ));
-                out.push_str(ddl.trim_end());
-                if !ddl.trim_end().ends_with(';') {
+                out.push_str(&format!("DROP TABLE IF EXISTS {};\n", target.quoted()));
+                out.push_str(&before);
+                out.push_str(ddl);
+                if !ddl.ends_with(';') {
                     out.push(';');
                 }
                 out.push_str("\n\n-- Data\n");
             }
-            _ => {
+            None => {
                 out.push_str("-- Structure unavailable (no source table) — INSERTs only\n\n");
             }
         }
         if records.is_empty() || columns.is_empty() {
             out.push_str("-- No records to export\n");
-            return out;
+        } else {
+            out.push_str(&target.inserts(columns, records));
         }
-
-        let cols_escaped = columns
-            .iter()
-            .map(|c| format!("`{}`", c.replace('`', "``")))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        for rec in records {
-            let vals = rec
-                .values
-                .iter()
-                .map(|v| escape_sql_value(v))
-                .collect::<Vec<_>>()
-                .join(", ");
-
-            out.push_str(&format!(
-                "INSERT INTO `{}` ({}) VALUES ({});\n",
-                table_name.replace('`', "``"),
-                cols_escaped,
-                vals
-            ));
-        }
-
+        out.push_str(&after_data);
         out
     }
 
@@ -271,35 +354,6 @@ fn escape_csv_field(field: &str) -> String {
         format!("\"{escaped}\"")
     } else {
         field.to_string()
-    }
-}
-
-/// Escapes a `Value` for SQL literals
-fn escape_sql_value(val: &Value) -> String {
-    match val {
-        Value::Null => "NULL".to_string(),
-        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-        Value::Int(n) => n.to_string(),
-        Value::UInt(u) => u.to_string(),
-        Value::Float(f) => f.to_string(),
-        Value::Decimal(s) => s.clone(),
-        Value::String(s) => {
-            let escaped = s.replace('\\', "\\\\").replace('\'', "''");
-            format!("'{escaped}'")
-        }
-        Value::Bytes(b) => {
-            // Hex literal X'...'
-            let hex_str = b.iter().map(|byte| format!("{:02X}", byte)).collect::<String>();
-            format!("X'{hex_str}'")
-        }
-        Value::Json(j) => {
-            let s = j.to_string().replace('\\', "\\\\").replace('\'', "''");
-            format!("'{s}'")
-        }
-        Value::DateTime(dt) => {
-            let escaped = dt.replace('\\', "\\\\").replace('\'', "''");
-            format!("'{escaped}'")
-        }
     }
 }
 
@@ -460,6 +514,58 @@ mod tests {
         assert!(csv.contains("2,,Tokyo"));
     }
 
+    fn target<'a>(driver_name: &'a str, table: &'a str) -> SqlTarget<'a> {
+        SqlTarget { table, namespace: Some("shop"), driver_name }
+    }
+
+    #[test]
+    fn test_sql_insert_follows_the_source_database() {
+        let cols = ["a", "b", "c", "d"].map(String::from);
+        let recs = [Record {
+            values: vec![
+                Value::String("C:\\é".to_string()),
+                Value::Bool(true),
+                Value::Bytes(vec![0xAB, 1]),
+                Value::Float(25.0),
+            ],
+        }];
+        for (driver, want) in [
+            ("MySQL", r"INSERT INTO `t` (`a`, `b`, `c`, `d`) VALUES ('C:\\é', TRUE, X'AB01', 25.0);"),
+            ("SQLite", r"INSERT INTO `t` (`a`, `b`, `c`, `d`) VALUES ('C:\é', TRUE, X'AB01', 25.0);"),
+            (
+                "PostgreSQL",
+                r#"INSERT INTO "shop"."t" ("a", "b", "c", "d") VALUES ('C:\é', TRUE, '\xAB01', 25.0);"#,
+            ),
+            (
+                "SQL Server",
+                r"INSERT INTO [shop].[t] ([a], [b], [c], [d]) VALUES (N'C:\é', 1, 0xAB01, 25.0);",
+            ),
+            (
+                "ClickHouse",
+                r"INSERT INTO `shop`.`t` (`a`, `b`, `c`, `d`) VALUES ('C:\\é', TRUE, unhex('AB01'), 25.0);",
+            ),
+        ] {
+            let sql = Exporter::format_sql_insert(&target(driver, "t"), &cols, &recs);
+            assert_eq!(sql.lines().last(), Some(want), "{driver}");
+        }
+    }
+
+    #[test]
+    fn test_postgres_dump_recreates_serial_sequences() {
+        let ddl = "CREATE TABLE \"shop\".\"t\" (\n    \"id\" INT4 NOT NULL DEFAULT nextval('t_id_seq'::regclass)\n);";
+        let recs = [Record { values: vec![Value::Int(7)] }];
+        let dump = Exporter::format_sql_dump(
+            &target("PostgreSQL", "t"),
+            Some(ddl),
+            &["id".to_string()],
+            &recs,
+        );
+        let at = |text: &str| dump.find(text).unwrap_or_else(|| panic!("no {text} in {dump}"));
+        assert!(at("DROP TABLE") < at("CREATE SEQUENCE IF NOT EXISTS t_id_seq;"));
+        assert!(at("CREATE SEQUENCE") < at("CREATE TABLE"));
+        assert!(at("VALUES (7)") < at("SELECT setval('t_id_seq', (SELECT COALESCE(MAX(\"id\"), 1) FROM"));
+    }
+
     #[test]
     fn test_sql_insert_export() {
         let cols = vec!["id".to_string(), "username".to_string(), "is_admin".to_string()];
@@ -473,7 +579,7 @@ mod tests {
             },
         ];
 
-        let sql = Exporter::format_sql_insert("users", &cols, &recs);
+        let sql = Exporter::format_sql_insert(&target("MySQL", "users"), &cols, &recs);
         assert!(sql.contains("INSERT INTO `users` (`id`, `username`, `is_admin`) VALUES (100, 'O''Connor', TRUE);"));
     }
 
@@ -482,7 +588,7 @@ mod tests {
         let cols = vec!["id".to_string()];
         let recs = vec![Record { values: vec![Value::Int(1)] }];
         let dump = Exporter::format_sql_dump(
-            "users",
+            &target("MySQL", "users"),
             Some("CREATE TABLE `users` (`id` int)"),
             &cols,
             &recs,
@@ -493,7 +599,7 @@ mod tests {
         assert!(dump.contains("INSERT INTO `users` (`id`) VALUES (1);"));
 
         // A DDL already ending in `;` is left alone.
-        let dump = Exporter::format_sql_dump("users", Some("CREATE TABLE t (id int);"), &cols, &recs);
+        let dump = Exporter::format_sql_dump(&target("MySQL", "users"), Some("CREATE TABLE t (id int);"), &cols, &recs);
         assert!(dump.contains("CREATE TABLE t (id int);\n"));
         assert!(!dump.contains(";;"));
     }
@@ -502,7 +608,7 @@ mod tests {
     fn test_sql_dump_without_ddl_falls_back_to_inserts() {
         let cols = vec!["id".to_string()];
         let recs = vec![Record { values: vec![Value::Int(1)] }];
-        let dump = Exporter::format_sql_dump("query_result", None, &cols, &recs);
+        let dump = Exporter::format_sql_dump(&target("MySQL", "query_result"), None, &cols, &recs);
         assert!(dump.contains("Structure unavailable"));
         assert!(dump.contains("INSERT INTO `query_result` (`id`) VALUES (1);"));
         assert!(!dump.contains("DROP TABLE"));

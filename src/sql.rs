@@ -254,9 +254,7 @@ pub fn build_insert_sql(
 }
 
 /// Build a single-row `INSERT` for copy-to-clipboard (row-as-INSERT), using
-/// the dialect-aware identifier quoting + value rendering. Unlike
-/// `Exporter::format_sql_insert` (which hardcodes backticks for the export
-/// file), this is safe on PostgreSQL too.
+/// the dialect-aware identifier quoting + value rendering.
 pub fn build_insert_row_sql(
     table: &str,
     columns: &[String],
