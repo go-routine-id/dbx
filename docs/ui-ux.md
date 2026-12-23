@@ -189,7 +189,7 @@ Result grid / data tab:
 | `←` `→`       | Move the column selection (scroll horizontally) |
 | `f` / `F`     | Follow a foreign key / find what references this row |
 | `e` / `i` / `x` | Edit cell / insert row / delete row     |
-| `ctrl+e`      | Export (CSV / JSON / SQL INSERT)         |
+| `ctrl+e` / `ctrl+x` | Export the whole table or result / cancel a running export |
 
 Explorer:
 

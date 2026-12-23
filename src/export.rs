@@ -3,6 +3,8 @@
 
 use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use anyhow::{Context, Result, bail};
 use rust_xlsxwriter::{Workbook, Worksheet};
 use serde_json::{Map, Value as JsonValue};
@@ -222,12 +224,48 @@ pub struct ExportSource {
 
 /// One export, with everything it needs to run in the background.
 pub struct ExportJob {
-    pub driver: std::sync::Arc<dyn crate::driver::Driver>,
+    pub driver: Arc<dyn crate::driver::Driver>,
     pub format: ExportFormat,
     pub path: String,
     /// `None` exports `result` instead.
     pub source: Option<ExportSource>,
     pub result: Option<(Vec<String>, Vec<Record>)>,
+    pub progress: Arc<ExportProgress>,
+}
+
+/// What a running export and the screen tell each other.
+#[derive(Default)]
+pub struct ExportProgress {
+    /// Rows written so far.
+    pub rows: AtomicUsize,
+    /// Set to stop; the file is then left as it was.
+    pub cancelled: AtomicBool,
+}
+
+/// A writer that fails once the export is cancelled, which also stops the
+/// long final step of an xlsx.
+struct CancellableWriter<'a, W> {
+    inner: W,
+    progress: &'a ExportProgress,
+}
+
+impl<W: Write> Write for CancellableWriter<'_, W> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.progress.cancelled.load(Ordering::Relaxed) {
+            return Err(std::io::Error::other("cancelled"));
+        }
+        self.inner.write(data)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<W: Seek> Seek for CancellableWriter<'_, W> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(to)
+    }
 }
 
 pub struct Exporter;
@@ -238,7 +276,7 @@ impl Exporter {
     /// The rows go straight from the driver into the file, so only a few are
     /// in memory at any time.
     pub async fn run(job: ExportJob) -> Result<(usize, PathBuf)> {
-        let ExportJob { driver, format, path, source, result } = job;
+        let ExportJob { driver, format, path, source, result, progress } = job;
         if source.is_none() && result.is_none() {
             bail!("no dataset available for export");
         }
@@ -283,7 +321,7 @@ impl Exporter {
             };
             let ddl = ddl.as_deref().map_err(String::as_str);
             let columns = table.as_ref().map(|s| s.columns.clone()).unwrap_or_default();
-            write_file(&path, format, &target, ddl, columns, rows)
+            write_file(&path, format, &target, ddl, columns, rows, &progress)
         });
         let sent = async {
             match (&source, result) {
@@ -336,6 +374,7 @@ fn write_file(
     ddl: Result<&str, &str>,
     mut columns: Vec<String>,
     mut rows: tokio::sync::mpsc::Receiver<RowMessage>,
+    progress: &ExportProgress,
 ) -> Result<Option<(usize, PathBuf)>> {
     let shown = resolve_path(path)?;
     // Replace what a link points to, not the link.
@@ -364,15 +403,18 @@ fn write_file(
             continue;
         }
         if out.is_none() {
-            let buffer = BufWriter::new(file.as_file());
+            let buffer = BufWriter::new(CancellableWriter { inner: file.as_file(), progress });
             let columns = std::mem::take(&mut columns);
             out = Some(RowWriter::begin(buffer, format, target, ddl, columns, dir)?);
         }
         let writer = out.as_mut().expect("just set");
         match message {
-            Some(RowMessage::Rows(records)) => writer
-                .rows(&records)
-                .with_context(|| format!("failed to write {}", path.display()))?,
+            Some(RowMessage::Rows(records)) => {
+                writer
+                    .rows(&records)
+                    .with_context(|| format!("failed to write {}", path.display()))?;
+                progress.rows.store(writer.count, Ordering::Relaxed);
+            }
             Some(RowMessage::Done) => break,
             _ => return Ok(None),
         }
@@ -381,6 +423,9 @@ fn write_file(
         .expect("set before the loop ends")
         .finish()
         .with_context(|| format!("failed to write {}", path.display()))?;
+    if progress.cancelled.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
     if let Some(existing) = existing {
         std::fs::set_permissions(file.path(), existing.permissions())?;
     }
@@ -714,7 +759,7 @@ mod tests {
             let (mut sink, rows) = RowSink::channel();
             let name = path.to_str().unwrap().to_string();
             let writer = tokio::task::spawn_blocking(move || {
-                write_file(&name, ExportFormat::Csv, &target("MySQL", "t"), Err(""), vec![], rows)
+                write_file(&name, ExportFormat::Csv, &target("MySQL", "t"), Err(""), vec![], rows, &Default::default())
             });
             sink.columns(vec!["a".to_string()]).await.unwrap();
             sink.row(Record { values: vec![Value::Int(1)] }).await.unwrap();
@@ -728,6 +773,27 @@ mod tests {
             assert_eq!(std::fs::read_to_string(&path).unwrap(), want);
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_export_keeps_the_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.xlsx");
+        std::fs::write(&path, "old").unwrap();
+        let progress = Arc::new(ExportProgress::default());
+        let (mut sink, rows) = RowSink::channel();
+        let (name, shared) = (path.to_str().unwrap().to_string(), progress.clone());
+        let writer = tokio::task::spawn_blocking(move || {
+            write_file(&name, ExportFormat::Xlsx, &target("MySQL", "t"), Err(""), vec![], rows, &shared)
+        });
+        sink.columns(vec!["a".to_string()]).await.unwrap();
+        sink.row(Record { values: vec![Value::Int(1)] }).await.unwrap();
+        // Every row has arrived; only the file remains to be finished.
+        progress.cancelled.store(true, Ordering::Relaxed);
+        sink.finish().await.unwrap();
+        assert!(writer.await.unwrap().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     fn some(text: &str) -> Option<String> {

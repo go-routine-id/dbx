@@ -552,7 +552,11 @@ impl Driver for PostgresDriver {
             escape_ident(&c.name),
             where_clause(filter)
         );
-        let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&self.pool);
+        // Closed afterwards: back in the pool, a connection stopped halfway
+        // would first read the rest of the table.
+        let mut conn = self.pool.acquire().await.context("failed to acquire connection from pool")?;
+        conn.close_on_drop();
+        let mut rows = sqlx::raw_sql(AssertSqlSafe(sql.as_str())).fetch(&mut *conn);
         let mut has_columns = false;
         while let Some(row) = rows
             .try_next()

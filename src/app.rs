@@ -200,8 +200,7 @@ pub struct App {
     erd_gen_rx: Option<tokio::sync::mpsc::Receiver<ErdGenResult>>,
     /// One-shot startup update check. `Some(latest)` means a newer release.
     update_check_rx: Option<tokio::sync::mpsc::Receiver<Option<String>>>,
-    /// The export running in the background: row count and path when done.
-    export_rx: Option<tokio::sync::mpsc::Receiver<anyhow::Result<(usize, PathBuf)>>>,
+    export_run: Option<ExportRun>,
     /// Console query running in the background, if any.
     query_run: Option<QueryRun>,
     /// Confirmation dialog for destructive delete on a saved connection.
@@ -237,6 +236,52 @@ pub struct App {
     /// Mirror of `driver.in_tx()` for the status bar — refreshed after every
     /// console run / commit / rollback (the real state lives in the driver).
     tx_active: bool,
+}
+
+/// The export running in the background.
+struct ExportRun {
+    /// Row count and path when done.
+    rx: tokio::sync::mpsc::Receiver<anyhow::Result<(usize, PathBuf)>>,
+    handle: tokio::task::JoinHandle<()>,
+    progress: std::sync::Arc<crate::export::ExportProgress>,
+    /// Rows to expect, where the grid knew.
+    total: Option<u64>,
+    /// When quitting was last held back for it.
+    quit_warned: Option<Instant>,
+}
+
+impl ExportRun {
+    fn status(&self) -> String {
+        let rows = self.progress.rows.load(std::sync::atomic::Ordering::Relaxed);
+        match self.total {
+            Some(total) => format!("exporting {rows} / {total} rows"),
+            None => format!("exporting {rows} rows"),
+        }
+    }
+
+    fn cancel(self) {
+        self.progress.cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.handle.abort();
+    }
+}
+
+/// Quit, unless that would stop an export: then only on the second request.
+fn request_quit(should_quit: &mut bool, export: &mut Option<ExportRun>, toasts: &mut Toasts) {
+    const CONFIRM_WITHIN: Duration = Duration::from_secs(5);
+    if let Some(run) = export
+        && run.quit_warned.is_none_or(|at| at.elapsed() > CONFIRM_WITHIN)
+    {
+        run.quit_warned = Some(Instant::now());
+        toasts.push(
+            ToastKind::Warning,
+            "an export is still running, press again to stop it and quit".to_string(),
+        );
+        return;
+    }
+    if let Some(run) = export.take() {
+        run.cancel();
+    }
+    *should_quit = true;
 }
 
 /// Mouse drag state for panning the ERD view. `start` anchors the
@@ -278,7 +323,7 @@ impl App {
             picker_test_rx: None,
             erd_gen_rx: None,
             update_check_rx: None,
-            export_rx: None,
+            export_run: None,
             query_run: None,
             confirm_delete_modal: None,
             mode: ScreenMode::Picker,
@@ -981,7 +1026,7 @@ impl App {
             && !key.modifiers.contains(KeyModifiers::SHIFT)
             && key.code == KeyCode::Char('c')
         {
-            self.should_quit = true;
+            request_quit(&mut self.should_quit, &mut self.export_run, &mut self.toasts);
             return;
         }
 
@@ -1749,7 +1794,7 @@ impl App {
                         return;
                     }
                     KeyCode::Char('q') if plain && !in_console_editor => {
-                        self.should_quit = true;
+                        request_quit(&mut self.should_quit, &mut self.export_run, &mut self.toasts);
                     }
                     _ => {}
                 }
@@ -3131,7 +3176,9 @@ impl App {
 
         // Screen S1 (Picker) Keybindings
         match key.code {
-            KeyCode::Char('q') => self.should_quit = true,
+            KeyCode::Char('q') => {
+                request_quit(&mut self.should_quit, &mut self.export_run, &mut self.toasts)
+            }
             KeyCode::Char('?') => self.help_open = true,
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected_connection > 0 {
@@ -3277,6 +3324,13 @@ impl App {
         let header = Line::from(header_spans);
         f.render_widget(Paragraph::new(header).style(theme.base()), layout.header);
 
+        // Goes first in the status bar, whose end is cut off when it's narrow.
+        let export = self
+            .export_run
+            .as_ref()
+            .map(|run| format!("{} (Ctrl+X cancels) · ", run.status()))
+            .unwrap_or_default();
+
         // Body
         match self.mode {
             ScreenMode::Picker => {
@@ -3293,7 +3347,8 @@ impl App {
                 } else {
                     "Select a connection"
                 };
-                statusbar::render(f, layout.status, context_text, &PICKER_HINTS, theme);
+                let context_text = format!("{export}{context_text}");
+                statusbar::render(f, layout.status, &context_text, &PICKER_HINTS, theme);
             }
             ScreenMode::Connected => {
                 if let Some(exp) = &mut self.explorer_state {
@@ -3311,7 +3366,7 @@ impl App {
                         } else {
                             ""
                         };
-                        format!("● {name} · {} {}{tx}", info.name, info.server_version)
+                        format!("{export}● {name} · {} {}{tx}", info.name, info.server_version)
                     }
                     _ => "● not connected".to_string(),
                 };
@@ -3534,7 +3589,22 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                 && key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::SHIFT)
             {
-                app.should_quit = true;
+                request_quit(&mut app.should_quit, &mut app.export_run, &mut app.toasts);
+                continue;
+            }
+            // Ctrl+X stops the export from anywhere but the filter dialog,
+            // where it clears the filter.
+            let filtering = matches!(
+                app.explorer_state.as_ref().and_then(|exp| exp.active_tab()),
+                Some(WorkspaceTab::Table(t)) if t.filter_modal.is_some()
+            );
+            if key.code == KeyCode::Char('x')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !filtering
+                && let Some(run) = app.export_run.take()
+            {
+                run.cancel();
+                app.toasts.push(ToastKind::Info, "export cancelled, no file written".to_string());
                 continue;
             }
             // P5: while a form-modal test is in flight, ignore ALL key input so the user
@@ -3741,7 +3811,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 continue;
                             }
 
-                            if app.export_rx.is_some() {
+                            if app.export_run.is_some() {
                                 app.toasts.push(
                                     ToastKind::Info,
                                     "an export is still running".to_string(),
@@ -3755,20 +3825,33 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                     .map(|res| (res.columns.clone(), res.records.clone())),
                                 _ => None,
                             };
+                            let total = match (exp.active_tab(), &result) {
+                                (_, Some((_, records))) => Some(records.len() as u64),
+                                (Some(WorkspaceTab::Table(t)), _) => t.page.total_records,
+                                _ => None,
+                            };
+                            let progress = std::sync::Arc::new(crate::export::ExportProgress::default());
                             let job = crate::export::ExportJob {
                                 driver: drv.clone(),
                                 format,
                                 path: target_path,
                                 source,
                                 result,
+                                progress: progress.clone(),
                             };
                             // A whole table can take a while; keep drawing.
                             let (tx, rx) = tokio::sync::mpsc::channel(1);
-                            tokio::spawn(async move {
+                            let handle = tokio::spawn(async move {
                                 let _ = tx.send(Exporter::run(job).await).await;
                             });
-                            app.export_rx = Some(rx);
-                            app.toasts.push(ToastKind::Info, "exporting...".to_string());
+                            app.export_run = Some(ExportRun {
+                                rx,
+                                handle,
+                                progress,
+                                total,
+                                quit_warned: None,
+                            });
+                            app.toasts.push(ToastKind::Info, "exporting, Ctrl+X cancels".to_string());
                             exp.export_modal = None;
                             continue;
                         }
@@ -5313,7 +5396,9 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                                 // We need the active driver for the driver-name sniff
                                 // (`quote_ident` + `single_row_suffix`) so this lives
                                 // here in the async event loop, not in `handle_key`.
-                                KeyCode::Char('x') | KeyCode::Char('X') if active_is_table => {
+                                KeyCode::Char('x') | KeyCode::Char('X')
+                                    if active_is_table
+                                        && !key.modifiers.contains(KeyModifiers::CONTROL) => {
                                     let can_edit = exp.driver_capabilities.contains(crate::driver::Capabilities::EDIT_DATA);
                                     if !can_edit {
                                         app.toasts.push(ToastKind::Warning, "active driver does not support editing data".to_string());
@@ -6089,8 +6174,8 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     }
                 }
             }
-            if let Some(rx) = &mut app.export_rx {
-                let outcome = match rx.try_recv() {
+            if let Some(run) = &mut app.export_run {
+                let outcome = match run.rx.try_recv() {
                     Ok(outcome) => Some(outcome),
                     Err(tokio::sync::mpsc::error::TryRecvError::Empty) => None,
                     Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
@@ -6098,7 +6183,7 @@ pub async fn run(cli_config: Option<PathBuf>) -> anyhow::Result<()> {
                     }
                 };
                 if let Some(outcome) = outcome {
-                    app.export_rx = None;
+                    app.export_run = None;
                     match outcome {
                         Ok((rows, path)) => app.toasts.push(
                             ToastKind::Success,

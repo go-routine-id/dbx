@@ -462,7 +462,11 @@ impl Driver for MySqlDriver {
         if let Some(v) = bind_value {
             query = query.bind(v);
         }
-        let mut rows = query.fetch(&self.pool);
+        // Closed afterwards: back in the pool, a connection stopped halfway
+        // would first read the rest of the table.
+        let mut conn = self.pool.acquire().await.context("failed to acquire connection from pool")?;
+        conn.close_on_drop();
+        let mut rows = query.fetch(&mut *conn);
         let mut has_columns = false;
         while let Some(row) = rows
             .try_next()
